@@ -57,15 +57,6 @@ _REFERENCE_TEXT_PATTERNS = (
         r"([A-Za-z0-9][A-Za-z0-9._/-]{2,127})"
     ),
 )
-_THAI_AMOUNT_LABEL_PATTERN = "|".join(
-    re.escape(unicodedata.normalize("NFKC", label))
-    for label in ("จำนวนเงิน", "ยอดเงิน")
-)
-_AMOUNT_TEXT_PATTERN = re.compile(
-    rf"(?im)(?:\bamount\b|{_THAI_AMOUNT_LABEL_PATTERN})\s*[:：]?\s*"
-    r"(?:THB\s*|฿\s*)?"
-    r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?![\w.,])"
-)
 _AKSON_AMOUNT_EXTRACTION_URL = (
     "https://backend.aksonocr.com/api/v1/key-extract"
 )
@@ -186,28 +177,6 @@ def _reference_from_text(ocr_result):
     return None
 
 
-def _amount_from_text(ocr_result):
-    texts = [ocr_result.get("raw_ocr_text"), ocr_result.get("text")]
-    raw_response = ocr_result.get("raw_response")
-    if isinstance(raw_response, dict):
-        texts.extend((raw_response.get("text"), raw_response.get("raw_ocr_text")))
-        pages = raw_response.get("pages")
-        if isinstance(pages, list):
-            texts.extend(
-                page.get("markdown") for page in pages if isinstance(page, dict)
-            )
-    for text in texts:
-        if not isinstance(text, str):
-            continue
-        normalized_text = unicodedata.normalize("NFKC", text)
-        normalized_text = _MARKDOWN_EMPHASIS_OPEN_PATTERN.sub("", normalized_text)
-        normalized_text = _MARKDOWN_EMPHASIS_CLOSE_PATTERN.sub("", normalized_text)
-        match = _AMOUNT_TEXT_PATTERN.search(normalized_text)
-        if match:
-            return match.group(1)
-    return None
-
-
 def _normalize_slip_date(value, *, buddhist_era=False):
     if not isinstance(value, str):
         return None
@@ -269,7 +238,7 @@ def _normalized_party_note_text(value):
 
 
 def _add_labeled_text_fields(parsed, ocr_result):
-    """Fill missing fields from unambiguous labeled OCR text, without I/O."""
+    """Fill labeled fields without I/O; return whether amount needs manual input."""
     from datetime import date
     from decimal import Decimal, InvalidOperation
 
@@ -291,6 +260,7 @@ def _add_labeled_text_fields(parsed, ocr_result):
     all_labels = {unicodedata.normalize("NFKC", label).casefold()
                   for group in labels.values() for label in group}
     all_labels.update(("time", "reference", "purpose", "เวลา", "หมายเลขอ้างอิง"))
+    amount_requires_manual = False
     for field, aliases in labels.items():
         # Never overwrite structured values, including invalid/ambiguous values.
         if any(isinstance(m, dict) and m.get(field) not in (None, "")
@@ -351,6 +321,9 @@ def _add_labeled_text_fields(parsed, ocr_result):
         if len(values) == 1 and None not in values:
             value = values.pop()
             parsed[field] = str(value) if field == "amount" else value
+        elif field == "amount" and values:
+            amount_requires_manual = True
+    return amount_requires_manual
 
 
 def _normalize_ocr_result_for_handoff(ocr_result):
@@ -388,8 +361,6 @@ def _normalize_ocr_result_for_handoff(ocr_result):
             if isinstance(candidate, dict) and candidate.get("amount") is not None:
                 amount = candidate["amount"]
                 break
-    if amount is None:
-        amount = _amount_from_text(ocr_result)
     if amount is not None:
         parsed["amount"] = amount
     party_note_mappings = [parsed, ocr_result]
@@ -414,7 +385,8 @@ def _normalize_ocr_result_for_handoff(ocr_result):
     parsed.pop("date", None)
     if normalized_date is not None:
         parsed["date"] = normalized_date
-    _add_labeled_text_fields(parsed, ocr_result)
+    if _add_labeled_text_fields(parsed, ocr_result):
+        normalized["amount_text_requires_manual"] = True
     normalized["parsed"] = parsed
     return normalized
 
@@ -970,7 +942,8 @@ def register(ctx):
                 _, date_ambiguous = _structured_date(result)
                 normalized = _normalize_ocr_result_for_handoff(result)
                 parsed = normalized["parsed"]
-                if parsed.get("amount") is None:
+                if (parsed.get("amount") is None
+                        and not normalized.get("amount_text_requires_manual")):
                     try:
                         extracted_amount = call_akson_amount_extraction(target_path)
                     except Exception:
@@ -1084,7 +1057,9 @@ def register(ctx):
                         ocr_res
                     )
                     parsed_fields = normalized_ocr_res["parsed"]
-                    if ingress_outcome is None and parsed_fields.get("amount") is None:
+                    if (ingress_outcome is None
+                            and parsed_fields.get("amount") is None
+                            and not normalized_ocr_res.get("amount_text_requires_manual")):
                         try:
                             extracted_amount = call_akson_amount_extraction(
                                 target_path

@@ -1,5 +1,6 @@
 """Synthetic labeled OCR regressions; no external services."""
 import copy
+from decimal import Decimal
 import importlib.util
 from pathlib import Path
 import unittest
@@ -64,3 +65,48 @@ class LabeledOCRTests(unittest.TestCase):
         result = BRIDGE._normalize_ocr_result_for_handoff(response)
         self.assertEqual(result["parsed"]["payee"], "Receiver")
         self.assertEqual(result["parsed"]["date"], "2026-09-18")
+
+    def test_normalization_rejects_conflicting_and_malformed_amount_text(self):
+        for text in ("Amount: 1\nAmount: 2", "Amount: 1.234",
+                     "Amount: 7.25\nAmount: unclear", "Amount: 0",
+                     "Amount: 1,23", "Amount: 7.25junk"):
+            for source in ({"raw_ocr_text": text}, {"text": text},
+                           {"raw_response": {"pages": [{"markdown": text}]}}):
+                with self.subTest(text=text, source=source):
+                    before = copy.deepcopy(source)
+                    with patch.object(BRIDGE.requests, "post") as post:
+                        result = BRIDGE._normalize_ocr_result_for_handoff(source)
+                    self.assertNotIn("amount", result["parsed"])
+                    self.assertEqual(source, before)
+                    post.assert_not_called()
+
+    def test_normalization_checks_amount_across_all_text_sources(self):
+        result = BRIDGE._normalize_ocr_result_for_handoff({
+            "raw_ocr_text": "Amount: 1",
+            "raw_response": {"text": "Amount: 2"},
+        })
+        self.assertNotIn("amount", result["parsed"])
+
+    def test_normalization_preserves_structured_amount_over_text(self):
+        for source in ({"parsed": {"amount": 9}},
+                       {"raw_response": {"parsed": {"amount": 9}}},
+                       {"raw_response": {"data": {"amount": 9}}}):
+            with self.subTest(source=source):
+                result = BRIDGE._normalize_ocr_result_for_handoff({
+                    **source, "raw_ocr_text": "Amount: 1\nAmount: 2",
+                })
+                self.assertEqual(result["parsed"]["amount"], 9)
+
+    def test_normalization_accepts_equivalent_amounts_and_existing_formats(self):
+        for text, expected in (
+            ("Amount: 1\nAmount: 1.00", "1"),
+            ("**จำนวนเงิน:** 1,250.50 บาท", "1250.50"),
+            ("Transfer amount\n7.25 THB", "7.25"),
+            ("Amount: ฿ 1.00", "1.00"),
+        ):
+            with self.subTest(text=text):
+                result = BRIDGE._normalize_ocr_result_for_handoff({"text": text})
+                self.assertEqual(
+                    Decimal(result["parsed"]["amount"].replace(",", "")),
+                    Decimal(expected),
+                )

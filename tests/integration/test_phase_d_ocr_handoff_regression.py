@@ -297,7 +297,7 @@ class PhaseDOcrHandoffRegressionTests(unittest.TestCase):
             (
                 "english_markdown_with_grouping",
                 {"parsed": {}, "raw_ocr_text": "Amount: 1,234.56"},
-                "1,234.56",
+                "1234.56",
             ),
             (
                 "thai_amount_markdown",
@@ -339,6 +339,36 @@ class PhaseDOcrHandoffRegressionTests(unittest.TestCase):
                     self.assertNotIn("amount", normalized["parsed"])
                 else:
                     self.assertEqual(normalized["parsed"]["amount"], expected)
+
+    def test_rejected_amount_text_creates_manual_amount_state(self):
+        for index, text in enumerate(("Amount: 1\nAmount: 2", "Amount: 1.234")):
+            with self.subTest(text=text):
+                reference = f"SYNTHETIC-REJECTED-AMOUNT-{index}"
+                normalized = self.bridge._normalize_ocr_result_for_handoff({
+                    "parsed": {"reference_no": reference, "date": "2026-09-18"},
+                    "text": text,
+                })
+                normalized = self.bridge._normalize_ocr_result_for_handoff(normalized)
+                created = self.controller.begin_from_ocr(
+                    tenant_id=f"synthetic-amount-tenant-{index}",
+                    chat_id="phase-d-synthetic-chat", thread_id=None,
+                    session_id=f"synthetic-amount-session-{index}",
+                    handoff_id=f"synthetic-amount-message-{index}",
+                    telegram_user_id="phase-d-synthetic-user",
+                    source_image_path=self.slip, ocr_result=normalized,
+                )
+                durable = self.store.get_by_reference(
+                    f"synthetic-amount-tenant-{index}", reference
+                )
+                self.assertTrue(durable["needs_amount"])
+                self.assertNotIn("amount", durable["ocr_fields"])
+                prompt = self.controller.render(
+                    created["transaction_id"], platform="telegram",
+                    chat_id="phase-d-synthetic-chat",
+                    telegram_user_id="phase-d-synthetic-user",
+                )
+                self.assertTrue(prompt["manual_input_required"])
+                self.assertIn("ยอดเงิน", prompt["text"])
 
     def test_invalid_or_ambiguous_ocr_date_keeps_manual_date_fallback(self):
         cases = (

@@ -14,10 +14,18 @@ installs the result. Inspect the generated diff before installation.
 
 Approved baseline SHA256:
 32888c5c7713b79abe17f89a2179532b955b748de519a385641083a0ca262eac
-Candidate SHA256:
+Historical candidate SHA256 (source `78b04d4` only):
 03adb9327f3f9acab0a9171e7a889bb2088a47f07c4956aac6b2c325a11c5b80
 
-Validation: 298 tests run, 296 passed, 2 skipped. Seven synthetic labeled-field
+Historical validation at `78b04d4`: 298 tests run, 296 passed, 2 skipped. Seven synthetic labeled-field
 tests also passed against the generated staging candidate. No live OCR,
 Telegram, Google, deployment, or restart performed. Existing pending records
 are not backfilled. The review-only synthetic slip remains unconfirmed.
+
+The amount ambiguity fix removes the branch's earlier first-match text parser
+and suppresses paid amount extraction for explicitly rejected amount text.
+The helper has changed, so regenerate the staging candidate and record its new
+hash after checking the actual runtime baseline. The historical candidate hash
+and candidate test result above do not validate the updated source. Check that
+the generated candidate has no earlier amount parser or extraction path that
+bypasses the helper; stop if the runtime differs from the approved baseline.
