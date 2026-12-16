@@ -22,7 +22,7 @@ const icon=k=>`<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="c
 const logo=`<svg aria-hidden="true" class="mark" viewBox="0 0 44 48"><path fill="currentColor" d="M3 13 13 8v27h29l-8 10H3zM17 6 27 1v19l-10 6z"/><path fill="#70a9ff" d="m17 31 14-9 11 6-3 3z"/></svg>`
 const fmt=n=>(n/100).toLocaleString('en-US',{minimumFractionDigits:n%100?2:0,maximumFractionDigits:2})
 const dateTH=(s,year=true)=>new Date(s).toLocaleDateString('th-TH',{day:'numeric',month:'short',year:year?'numeric':undefined,timeZone:'Asia/Bangkok'})
-const now=Ledger.today
+const now=()=>qa&&source.length?source.map(r=>r.date).sort().at(-1):Ledger.today()
 const cats=['ค่าวัสดุ','ค่าแรง','ค่าน้ำมัน','ค่าขนส่ง','ค่าจ้างเหมา','รับเงินงวด','อื่น ๆ']
 const names={'PILOT-01':'โครงการทดลอง 01','PILOT-02':'โครงการทดลอง 02'}
 const labels={company:'กิจการ',income:'รายรับ',expense:'รายจ่าย',net:'คงเหลือสุทธิ',date:'วันที่',amount:'จำนวนเงิน',type:'ประเภท',ref:'เลขอ้างอิง',project:'โครงการ',category:'หมวด',payer:'ผู้จ่าย',payee:'ผู้รับ',note:'หมายเหตุ',confirmed:'สถานะ'}
@@ -43,6 +43,9 @@ const sample=()=>{
 }
 let mode='demo',page='home',period='today',filter='all',project='',days=7,query='',current,source=[],asof=''
 const live=!!document.querySelector('meta[name="lekza-api"]')
+const qa=live&&typeof location!=='undefined'&&new URLSearchParams(location.search).get('qa')==='1'
+let stale=false
+const notice=()=>stale?'<div class="panel" role="alert">ยอดยังไม่อัปเดต · กำลังแสดงยอดล่าสุดที่ตรวจผ่าน กรุณาตรวจสอบการซิงก์ก่อนใช้ยอด</div>':''
 const key=()=> 'lekza.v1.'+mode
 
 function read(){
@@ -62,11 +65,11 @@ const button=(action,body,cls='',attr='')=>`<button type="button" class="${cls}"
 const options=(obj,val)=>Object.entries(obj).map(([k,v])=>`<option value="${esc(k)}" ${k===val?'selected':''}>${esc(v)}</option>`).join('')
 const sections=live?{home:'ภาพรวม',list:'รายการ',grid:'เมนู',report:'รายงาน',setting:'ตั้งค่า'}:
   {home:'ภาพรวม',list:'รายการ',pending:'รอยืนยัน',setting:'ตั้งค่า'}
-const title=()=>({demo:'ข้อมูลตัวอย่าง',pilot:'ทดลองในเครื่อง',file:'CSV · อ่านอย่างเดียว',telegram:'Staging · ข้อมูล ณ '+asof})[mode]
+const title=()=>({demo:'ข้อมูลตัวอย่าง',pilot:'ทดลองในเครื่อง',file:'CSV · อ่านอย่างเดียว',telegram:(qa?'สมุดทดลอง QA · อ่านอย่างเดียว':'Staging')+' · ข้อมูล ณ '+asof})[mode]
 const brand=`<strong class="brand">${logo} <span>LekzaWorks<small>ผู้ช่วยที่ไม่เคยหลับ</small></span></strong>`
 const addBtn=()=>button('add',icon('add')+' เพิ่มรายการ','primary')
 const botURL='https://t.me/lekza_hermes_staging_bot'
-const tg=(txt='')=>`<a class="tg" rel="noopener noreferrer" target="_blank" href="${botURL}?text=${encodeURIComponent(txt)}">${icon('send')} ${txt||'เปิดแชท Staging'}</a>`
+const tg=(txt='')=>qa?'':`<a class="tg" rel="noopener noreferrer" target="_blank" href="${botURL}?text=${encodeURIComponent(txt)}">${icon('send')} ${txt||'เปิดแชท Staging'}</a>`
 const shortcuts=[
   ['slip','camera','ส่งสลิป'],['income','income','รายรับ'],['expense','expense','รายจ่าย'],
   ['projects','project','โครงการ'],['list','list','รายการ'],['report','report','รายงาน']
@@ -125,7 +128,7 @@ function lifetime(id){
 function breakdown(subset){
   const all=Object.entries(projectNames()).filter(([id])=>!project||id===project)
   const count=all.filter(([id])=>jobs[id]?.state==='archived').length
-  return `<div class="panel breakdown"><div class="row"><h2>เงินสดสุทธิรายโครงการ</h2>${Object.keys(jobs).length?button('createJob','+ สร้าง','link'):''}</div>
+  return `<div class="panel breakdown"><div class="row"><h2>เงินสดสุทธิรายโครงการ</h2>${!qa&&!stale&&Object.keys(jobs).length?button('createJob','+ สร้าง','link'):''}</div>
   <small>รับหักจ่ายที่ยืนยันแล้วในช่วงที่เลือก · แตะชื่อเพื่อดูตลอดโครงการ</small>
   ${count&&!project?button('archiveList',showArchive?'ซ่อนคลัง':'แสดงคลัง ('+count+')','link'):''}
   ${all.filter(([id])=>project||showArchive||jobs[id]?.state!=='archived').map(([id,label])=>{
@@ -136,6 +139,8 @@ function breakdown(subset){
 }
 function jobDetail(id){
   const j=jobs[id], active=j.state==='active'
+  if(qa||stale)return modal(`<small>${title()}</small>${notice()}<h2>${esc(companies[owners[id]])} · ${esc(names[id])}</h2>
+    <small>${states[j.state]}</small>${lifetime(id)}${button('project:'+id,'ดูรายการของโครงการ','primary')}`)
   const act=(op,label,cls='')=>button('doJob:'+op+':'+id,label,cls)
   modal(`<small>${esc(companies[owners[id]])}</small><h2>${esc(names[id])}</h2>
     <small>${states[j.state]} ${j.closed?'· ปิดเมื่อ '+dateTH(j.closed):''}</small>
@@ -254,7 +259,7 @@ function report(){
 }
 function render(){
   nav()
-  main.innerHTML=heading()+(page==='home'||page==='report'?dashboard(page==='report'):page==='setting'?settings():listing())+report()
+  main.innerHTML=notice()+heading()+(page==='home'||page==='report'?dashboard(page==='report'):page==='setting'?settings():listing())+report()
   plot()
 }
 function modal(s){
@@ -287,7 +292,7 @@ function review(r){
   const suggestions=Array.from(new Set(rows.filter(x=>x.payee&&x.payee===r.payee&&x.confirmed).map(x=>x.category).concat(cats)))
   const projects=projectNames()
   const suggested=project||rows.find(x=>x.confirmed&&x.payee===r.payee)?.project
-  main.innerHTML=`<div class="review"><header>${button('back',icon('back'),'more','aria-label="กลับ"')}<div><h1>${fresh?'เพิ่มรายการ':r.confirmed?'รายละเอียดรายการ':'ตรวจสอบรายการ'}</h1>
+  main.innerHTML=notice()+`<div class="review"><header>${button('back',icon('back'),'more','aria-label="กลับ"')}<div><h1>${fresh?'เพิ่มรายการ':r.confirmed?'รายละเอียดรายการ':'ตรวจสอบรายการ'}</h1>
     <small>${title()} · ${editable?'ตรวจข้อมูลก่อนบันทึก':'อ่านอย่างเดียว'}</small></div></header>
     <div class="reviewGrid"><section>
     ${mode==='demo'&&!fresh?`<div class="panel preview">${slip(original)}<div>${icon('list')}<h3>ต้นฉบับจำลอง</h3><p>ตรวจเทียบข้อมูลก่อนยืนยัน</p>${button('expand','ดูภาพเต็ม','plain')}</div></div>`:`<div class="panel"><h2>${fresh?'กรอกข้อมูลทดสอบ':esc(r.ref)}</h2><p>${editable?'รายการนี้บันทึกในเบราว์เซอร์ ส่งสลิปให้บอตหากต้องการใช้ OCR ของ Staging':'นำเข้าเฉพาะข้อมูลรายการ ไม่มีภาพสลิป'}</p>${tg()}</div>`}
@@ -355,6 +360,7 @@ document.addEventListener('click',e=>{
   if(k==='close')dlg.close()
   if(live&&k==='archiveList'){showArchive=!showArchive;render()}
   if(live&&k==='job'&&jobs[v])jobDetail(v)
+  if((qa||stale)&&['doJob','createJob','draftJob','print'].includes(k))return toast('อ่านอย่างเดียว')
   if(live&&(k==='doJob'||k==='createJob')){
     const [op,id]=k==='createJob'?['create','']:parts
     if(op==='create'||op==='customer'){
@@ -419,10 +425,12 @@ async function connect(){
   if(!tgApp?.initData)return showEntry('direct')
   try{
     tgApp.ready()
-    const res=await fetch('/api/pilot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({initData:tgApp.initData}),cache:'no-store',redirect:'error'})
+    const res=await fetch(qa?'/api/qa':'/api/pilot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({initData:tgApp.initData}),cache:'no-store',redirect:'error'})
     if(res.status===403)return showEntry('denied')
     if(!res.ok)throw Error()
     const snapshot=await res.json()
+    if(qa?snapshot.scope!=='qa-v1':snapshot.scope==='qa-v1')throw Error()
+    stale=!!snapshot.stale
     if(!snapshot.companies||!snapshot.parent)throw Error()
     companies=snapshot.companies;owners=snapshot.parent
     jobs=snapshot.jobs||{}
@@ -436,6 +444,11 @@ async function connect(){
     if(mode==='telegram'){rows=source;go(page,filter)}
     else{
       dataset('telegram')
+      if(qa){
+        const id=Object.keys(jobs).find(id=>jobs[id].state==='closed'&&names[id]==='Site B')
+        if(id){company=owners[id];render();jobDetail(id)}
+        return
+      }
       quickAction(new URLSearchParams(location.search).get('menu'))
     }
   }catch{

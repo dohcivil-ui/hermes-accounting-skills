@@ -437,9 +437,11 @@ def render_telegram(report):
     return "\n\n".join(sections)
 
 
-def daily_text(period, projects, rows):
+def daily_text(period, projects, rows, previous_day=None):
     """A late posting is disclosed once, outside the next day's dated totals."""
     cutoff = datetime.combine(period.end, datetime.min.time(), BANGKOK).replace(hour=21)
+    since = previous_day or period.start - timedelta(days=1)
+    previous_cutoff = datetime.combine(since, cutoff.timetz())
     current, late, seen = [], [], set()
     for row in rows:
         if str(row.get("status")).strip() != "confirmed":
@@ -462,7 +464,7 @@ def daily_text(period, projects, rows):
         if confirmed > cutoff:
             continue
         day = _transaction_date(row["date"])
-        if day < period.start and confirmed > cutoff - timedelta(days=1):
+        if day < period.start and (confirmed > previous_cutoff or day > since):
             if row["type"] not in ("income", "expense"):
                 raise MalformedSheetRowError("Unknown transaction type")
             kind = "รับ" if row["type"] == "income" else "จ่าย"
@@ -470,6 +472,8 @@ def daily_text(period, projects, rows):
         current.append(row)
     report = aggregate_report("daily", period, projects, current)
     text = "ยอด ณ 21:00 น. เวลาไทย\n" + render_telegram(report)
+    if since < period.start - timedelta(days=1):
+        text += f"\nรอบล่าสุดที่ส่งครบ {since:%d/%m/%Y} · ตรวจสอบวันที่ขาดส่งแยกจากยอดวันนี้"
     if late:
         text += "\n\nยืนยันย้อนหลัง · แยกจากยอดวันนี้\n" + "\n".join(late)
     return report, text
@@ -934,6 +938,22 @@ class DeliveryLedger:
                 )"""
             )
 
+    def previous_daily(self, period_key, destination):
+        """Only complete chunk sets advance the watermark for this chat."""
+        with self._connection() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_text'").fetchone():
+                return None
+            for key, frozen in db.execute(
+                    "SELECT day,chunks FROM daily_text WHERE destination=? AND day<? ORDER BY day DESC",
+                    (destination, period_key)):
+                delivered = {r[0] for r in db.execute(
+                    """SELECT chunk_index FROM report_deliveries WHERE report_type='daily'
+                       AND destination=? AND period_key=? AND artifact_type='telegram_text'
+                       AND state='delivered'""", (destination, key))}
+                if delivered and delivered == set(range(len(json.loads(frozen)))):
+                    return date.fromisoformat(key)
+        return None
+
     def freeze_daily(self, period_key, destination, chunks):
         """Keep chunk boundaries stable even if corrections arrive between retries."""
         with self._connection() as db:
@@ -1078,7 +1098,8 @@ class ReportRunner:
         period = ensure_schedule_due(report_type, now)
         projects, transactions = self._reader.read()
         if report_type == "daily":
-            report, text = daily_text(period, projects, transactions)
+            previous = self._ledger.previous_daily(period.key, self._destination)
+            report, text = daily_text(period, projects, transactions, previous)
             chunks = self._ledger.freeze_daily(period.key, self._destination,
                 chunk_telegram_text(text, limit=self._telegram_limit))
         else:

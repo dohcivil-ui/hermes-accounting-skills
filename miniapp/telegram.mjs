@@ -41,18 +41,28 @@ const worker={
    if(req.method!=='POST'||!req.headers.get('content-type')?.startsWith('application/json'))return deny()
    const now=Math.floor(Date.now()/1000)
    try{
-     const limit=path==='/api/pilot'?12288:250000
+     const reading=path==='/api/pilot'||path==='/api/qa'
+     const limit=reading?12288:250000
      if(!req.headers.has('content-length')||Number(req.headers.get('content-length'))>limit)return deny()
      const body=await req.json()
-     if(path==='/api/pilot'&&await owner(body.initData,env,now)){
-       const entry=await env.DB.prepare('SELECT payload FROM pilot_view WHERE slot=1').first()
+     if(reading&&await owner(body.initData,env,now)){
+       const table=path==='/api/qa'?'qa_view':'pilot_view'
+       const entry=await env.DB.prepare(`SELECT payload FROM ${table} WHERE slot=1`).first()
        if(!entry)return new Response('Waiting for staging',{status:503,headers})
        return Response.json(JSON.parse(entry.payload),{headers})
      }
      if(path==='/api/snapshot'&&typeof body.payload==='string'&&await signed(env.PILOT_VERIFY_KEY,body.payload,body.signature)){
        const view=JSON.parse(body.payload)
-       if(view.scope!=='pilot-v1'||!Number.isSafeInteger(view.stamp)||Math.abs(now-view.stamp)>120||!Array.isArray(view.rows))return deny()
-       const result=await env.DB.prepare('INSERT INTO pilot_view(slot,stamp,payload) VALUES(1,?,?) ON CONFLICT(slot) DO UPDATE SET stamp=excluded.stamp,payload=excluded.payload WHERE excluded.stamp>pilot_view.stamp').bind(view.stamp,body.payload).run()
+       if(!Number.isSafeInteger(view.stamp)||Math.abs(now-view.stamp)>120)return deny()
+       const qa=view.scope==='qa-v1'||view.scope==='qa-stale-v1'
+       const table=qa?'qa_view':'pilot_view'
+       if(view.scope==='pilot-stale-v1'||view.scope==='qa-stale-v1'){
+         // Preserve the verified data and its original display time. Only advance the event clock.
+         const result=await env.DB.prepare(`UPDATE ${table} SET stamp=?,payload=json_set(payload,'$.stale',1) WHERE slot=1 AND stamp<=?`).bind(view.stamp,view.stamp).run()
+         return Response.json({updated:result.meta.changes===1},{headers})
+       }
+       if(!['pilot-v1','qa-v1'].includes(view.scope)||!Array.isArray(view.rows))return deny()
+       const result=await env.DB.prepare(`INSERT INTO ${table}(slot,stamp,payload) VALUES(1,?,?) ON CONFLICT(slot) DO UPDATE SET stamp=excluded.stamp,payload=excluded.payload WHERE excluded.stamp>${table}.stamp`).bind(view.stamp,body.payload).run()
        return Response.json({updated:result.meta.changes===1},{headers})
      }
    }catch{}

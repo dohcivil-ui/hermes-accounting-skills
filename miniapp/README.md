@@ -14,6 +14,14 @@ party names, notes and attachments stay out of the snapshot. A read refresh
 retrieves the latest stored snapshot and cannot trigger Google writes.
 After five minutes, close and reopen the Mini App to obtain fresh proof.
 
+The Staging QA button opens the same viewer with `?qa=1`. It requires
+the same Telegram owner proof. Signed `qa-v1` snapshots are stored separately
+in `qa_view`. Apply its additive schema migration before publishing the viewer.
+Never send test data as `pilot-v1`. Signed stale events retain the verified
+snapshot time and amounts until a newer verified snapshot replaces them.
+If Telegram resumes an earlier window, close the Mini App before reopening.
+The Worker tests use Node.js 24 with the built-in SQLite module.
+
 ## Staging project controls
 
 Select a project in Dashboard to see its entire history alongside period

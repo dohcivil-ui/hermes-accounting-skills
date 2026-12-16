@@ -13,7 +13,18 @@ interruption. Never resubmit the receipt. If identity checks fail, reconcile
 the audit, file parent and both books manually before continuing. Keep the
 books exclusive to this writer. Refresh the read-only Mini App after changes.
 
+The Dashboard requires exact equality of confirmed transaction IDs between
+the two pilot books and owner-scoped company rows in SQLite. Legacy single-book
+rows without a company or pilot project are outside that comparison. On read
+failure a signed warning updates the status of the last verified snapshot.
+If the publisher cannot reach the viewer, the chat warning and displayed
+snapshot time are the remaining indicators. The QA table is independent.
+
 Daily scheduled text uses the Bangkok cutoff and a persisted chunk list.
+The last fully delivered frozen daily message for that destination defines
+the previous cutoff. Without such a message the fallback is yesterday at
+21:00. Confirmed items from missed dates and subsequent late confirmations
+are listed outside today's totals. A partial send does not advance the cutoff.
 Late rows are a separate note. Older single-book rows without confirmation
 times retain their legacy date behavior. Weekly and monthly totals use slip
 dates. OCR metrics count attempted upload and extraction HTTP calls for a

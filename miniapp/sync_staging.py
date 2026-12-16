@@ -44,6 +44,7 @@ def summarize(projects, transactions, owned, reporting):
                          date=reporting._transaction_date(t["date"]).isoformat(),
                          amount=int(cents), category=t["category"] or "-", type=t["type"],
                          confirmed=True, note="", payer="-", payee="-"))
+    guard(seen == set(owned))
     return dict(scope="pilot-v1", stamp=int(time.time()), rows=rows, names=names,
                 companies=companies, parent=parent)
 
@@ -82,6 +83,15 @@ def add_jobs(view, reader, settings, history, job_module):
     view["jobs"] = jobs
 
 
+def _publish(payload, signing_key):
+    view = json.dumps(payload, ensure_ascii=True)
+    sig = Ed25519PrivateKey.from_private_bytes(signing_key.read_bytes()).sign(view.encode())
+    res = requests.post("https://lekzaworks-tg-pilot-261216.suriya-p99.chatgpt.site/api/snapshot",
+                        json=dict(payload=view, signature=base64.urlsafe_b64encode(sig).decode()),
+                        timeout=20, allow_redirects=False)
+    guard(res.status_code == 200 and res.json().get("updated") is True)
+
+
 def sync(settings=None):
     e = os.environ
     root = Path("/data/lekza-staging")
@@ -96,13 +106,27 @@ def sync(settings=None):
     signing_key = root / "state/mini-dashboard-signing.key"
     guard(str(db) == e["LEKZA_TRANSACTION_STATE_DB"] and db.resolve(strict=True) == db)
     guard(signing_key.resolve(strict=True) == signing_key)
+    started = int(time.time())
+    try:
+        payload = _collect(settings, db, uid)
+    except Exception:
+        # No partial ledger or identifiers may leave the host on failure.
+        _publish(dict(scope="pilot-stale-v1", stamp=started), signing_key)
+        raise
+    payload["stamp"] = started
+    _publish(payload, signing_key)
+
+
+def _collect(settings, db, uid):
     sys.path.insert(0, "/data/skills/accounting/conversational-accounting-agent/scripts")
     import query_accounting as q
     reader = q.build_reader()
     projects, tx = reader.read()
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         owned = {row[0]: row[1:] for row in conn.execute(
-            "SELECT transaction_id, company_id, project_id FROM transaction_state WHERE telegram_user_id=? AND chat_id=? AND current_state=?",
+            """SELECT transaction_id, company_id, project_id FROM transaction_state
+               WHERE telegram_user_id=? AND chat_id=? AND current_state=?
+               AND (company_id IS NOT NULL OR project_id LIKE 'PILOT-%')""",
             (uid, uid, "confirmed"))}
         history = {r[0] for r in conn.execute("SELECT DISTINCT project_id FROM transaction_state")}
     history.update(t["project_id"] for t in tx)
@@ -112,12 +136,7 @@ def sync(settings=None):
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         add_changes(payload, conn, uid)
     add_jobs(payload, reader, settings, history, project_jobs)
-    view = json.dumps(payload, ensure_ascii=True)
-    sig = Ed25519PrivateKey.from_private_bytes(signing_key.read_bytes()).sign(view.encode())
-    res = requests.post("https://lekzaworks-tg-pilot-261216.suriya-p99.chatgpt.site/api/snapshot",
-                        json=dict(payload=view, signature=base64.urlsafe_b64encode(sig).decode()),
-                        timeout=20, allow_redirects=False)
-    guard(res.status_code == 200 and res.json().get("updated") is True)
+    return payload
 
 
 if __name__ == "__main__":

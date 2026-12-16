@@ -313,6 +313,29 @@ class ReportRunnerDeliveryTests(unittest.TestCase):
                 self.assertEqual(0,self.runner(telegram_limit=100).run("daily",now).delivered)
         self.assertEqual(len(self.sender.sent),3)
 
+    def test_daily_gap_carries_late_and_missed_day_once(self):
+        row = self.reader._session.transactions[1]
+        row[2], row[17] = "2026-12-31", "2026-12-31T14:05:00Z"
+        missed = row.copy()
+        missed[0], missed[2], missed[17] = "missed", "2027-01-01", "2027-01-01T08:00:00Z"
+        self.reader._session.transactions.append(missed)
+        for day in ("2026-12-31", "2027-01-02", "2027-01-03"):
+            self.runner().run("daily", datetime.fromisoformat(day+"T21:00:00+07:00"))
+            message = self.sender.sent[-1][2]
+            self.assertNotIn("500.00", message.split("ยืนยันย้อนหลัง")[0])
+            self.assertEqual(message.count("500.00"), 2 if day=="2027-01-02" else 0)
+
+    def test_partial_day_is_not_a_watermark_or_shared_across_chats(self):
+        ledger = reporting.DeliveryLedger(self.ledger_path)
+        ledger.freeze_daily("2026-12-15", "qa", ["one", "two"])
+        for index in range(2):
+            key = ledger.ensure("daily", "2026-12-15", "qa", "telegram_text", index)
+            claim = ledger.claim(key)
+            ledger.mark_external_attempt(claim)
+            ledger.mark_delivered(claim, str(index))
+            self.assertEqual(ledger.previous_daily("2026-12-16","qa") is not None, index == 1)
+            self.assertIsNone(ledger.previous_daily("2026-12-16","other"))
+
     def test_exact_bangkok_cutoff_and_malformed_timestamp(self):
         row = self.reader._session.transactions[1]
         row[17] = "2026-09-03T21:00:00+07:00"

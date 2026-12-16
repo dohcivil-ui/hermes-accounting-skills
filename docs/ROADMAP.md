@@ -14,8 +14,9 @@ not establish completion of all the numbered phases below.
   a signed staging snapshot. Audited corrections, the transfer hold and
   the daily cutoff have local regression coverage. Isolated Google correction,
   close, Telegram test delivery, PDF and browser snapshot checks passed.
-  Verify the deployed correction handler and signed Mini App on a phone
-  against isolated data before approving cutover.
+  The Staging QA move survived a lost Drive response. The signed Telegram
+  Web view retained verified totals during a mismatch and recovered on refresh.
+  Check the QA button on a native phone before approving cutover.
 - Verified separate staging books and folders, same-named projects, caption
   routing, confirmation, cross-company duplicate suppression, similarity
   warnings and dashboard refresh. Both company filters agree with chat totals.
@@ -27,8 +28,9 @@ not establish completion of all the numbered phases below.
   passed in a disposable Staging book.
 - Keep synthetic records away from real accounts. Confirm project ownership,
   arrange durable Google authorization and test representative redacted slips.
-- Verify actual daily delivery at 21:00 Bangkok before requesting approval.
-  Sunday and month-end deliveries remain follow-up checks.
+- Daily delivery arrived once at 21:01 Bangkok on the pre-update build.
+  Verify the updated daily cutoff on its next scheduled run. Sunday and
+  month-end deliveries remain follow-up checks.
 - Production routing, owner verification, signing keys and a dedicated
   Dashboard endpoint need a separate cutover review. Never reuse pilot
   bindings for the live bot.

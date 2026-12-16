@@ -2,10 +2,14 @@
 from datetime import date
 from decimal import Decimal
 import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from miniapp.sync_staging import summarize, sync, add_jobs
+from miniapp.sync_staging import summarize, sync, add_jobs, _collect
 from types import SimpleNamespace
 
 
@@ -29,6 +33,17 @@ class ExportTests(unittest.TestCase):
         self.assertNotIn('private', json.dumps(result))
         self.assertEqual([100], [item['amount'] for item in result['rows']])
 
+    def test_confirmed_ids_must_match_in_both_directions(self):
+        extra = dict(self.row, transaction_id='missing', amount='2500.00')
+        owned = dict(self.ids, missing=('PILOT-01','PILOT-01-a'))
+        for rows, ids in (([self.row], owned),
+                          ([self.row, dict(extra, status='deleted')], owned),
+                          ([self.row, extra], self.ids),
+                          ([extra], self.ids)):
+            with self.subTest(count=len(rows), ids=len(ids)), self.assertRaises(ValueError):
+                summarize(self.projects, rows, ids, Reporting)
+        self.assertEqual(250000, summarize(self.projects, [self.row, extra], owned, Reporting)['rows'][1]['amount'])
+
     def test_job_snapshot_restricts_delete_and_hides_private_fields(self):
         result = summarize(self.projects, [self.row], self.ids, Reporting)
         schema = SimpleNamespace(SUMMARY=("id",), STATES={"active"}, cents=lambda v:int(Decimal(v)*100))
@@ -41,6 +56,34 @@ class ExportTests(unittest.TestCase):
         self.assertTrue(result['jobs']['PILOT-02-a']['canDelete'])
         self.assertEqual(result['jobs']['PILOT-02-a']['value'], 250025)
         self.assertNotIn('private', json.dumps(result))
+
+    def test_sqlite_confirmed_expense_missing_from_sheet_and_inverse(self):
+        entries = []
+        reader = SimpleNamespace(read=lambda: (self.projects, entries))
+        query = SimpleNamespace(build_reader=lambda: reader, _reporting_module=lambda: Reporting)
+        with tempfile.TemporaryDirectory() as folder, patch('sys.path', list(sys.path)), \
+                patch.dict('sys.modules', query_accounting=query, project_jobs=SimpleNamespace()), \
+                patch('miniapp.sync_staging.add_jobs') as jobs:
+            path = Path(folder) / 'synthetic.db'
+            db = sqlite3.connect(path)
+            try:
+                db.execute("""CREATE TABLE transaction_state (transaction_id,company_id,project_id,
+                           telegram_user_id,chat_id,current_state,amount)""")
+                db.execute("""INSERT INTO transaction_state VALUES
+                           ('private-identifier','PILOT-01','PILOT-01-a','qa','qa','confirmed',2500)""")
+                db.commit()
+                with self.assertRaises(ValueError):
+                    _collect({}, path, 'qa')
+                jobs.assert_not_called()
+                entries.append(dict(self.row, amount='2500.00'))
+                self.assertEqual(_collect({}, path, 'qa')['rows'][0]['amount'], 250000)
+                db.execute("UPDATE transaction_state SET current_state='waiting_review'")
+                db.commit()
+                with self.assertRaises(ValueError):
+                    _collect({}, path, 'qa')
+                jobs.assert_called_once()
+            finally:
+                db.close()
 
     def test_wrong_owner_duplicate_or_bad_amount(self):
         for rows, ids in (([self.row], {}), ([self.row, self.row], self.ids),

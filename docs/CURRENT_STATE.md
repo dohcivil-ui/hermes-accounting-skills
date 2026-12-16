@@ -1,5 +1,34 @@
 # Current State
 
+## Staging reconciliation on 2026-12-16
+
+The daily job scheduled at 21:00 Bangkok was delivered once at 21:01.
+Telegram Web, the delivery ledger and scheduler status agreed. This run
+predated the update below. The new cutoff logic still needs a scheduled run.
+
+Staging now runs the correction and reconciliation changes. Both SQLite
+backups passed integrity checks before installation. Nine runtime files
+matched the expected previous revision and were backed up. Both pilot books
+retained their Projects and Transactions ranges. After restart, the owner
+chat and signed Dashboard showed the same expenses without QA rows.
+
+An isolated Staging run with synthetic input and real Google APIs lost
+the Drive response after a move. Reads were blocked until resume completed.
+One expense remained, the original file ID was retained, both audit events
+were unique and a second confirmation was refused. Telegram Web opened
+the owner-only QA view on viewer version 5. The source had no counted rows.
+The destination showed the income, expense, Thai correction history and
+closed result. A signed QA warning retained the last good totals and time.
+Refreshing after a valid publication cleared it. Native phone testing is
+still outstanding.
+
+The installed runner passed isolated daily, Sunday and month-end checks
+with a capture sender, including suppression on replay. A missed-day
+simulation carried a late 2,500 THB item exactly once outside current totals.
+Staging still uses its existing Google grant. The Personal client could
+not read metadata for either pilot folder or the three existing files.
+Keep the existing grant until access and private file tags are verified.
+
 ## Candidate review on 2026-12-16
 
 An isolated Staging QA book exercised create, customer, value, close,

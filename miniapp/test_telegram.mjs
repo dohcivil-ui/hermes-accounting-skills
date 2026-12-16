@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {generateKeyPairSync,createHash,sign} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {runInNewContext} from 'node:vm'
+import {DatabaseSync} from 'node:sqlite'
 import worker,{owner} from './telegram.mjs'
 const {privateKey,publicKey}=generateKeyPairSync('ed25519')
 const key=publicKey.export({type:'spki',format:'der'}).subarray(-32).toString('hex')
@@ -118,8 +119,35 @@ test('only a fresh signed proof for the expected bot and user',async()=>{
  assert.equal(await owner(proof(),env,123758,key),false)
  assert.equal(await owner(proof(),{...env,PILOT_BOT_ID:'12'},123457,key),false)
 })
+test('signed warnings retain good rows and original time, separately for QA and pilot',async()=>{
+ const db=new DatabaseSync(':memory:')
+ db.exec(readFileSync(new URL('./schema.sql',import.meta.url),'utf8'))
+ const DB={prepare(sql){const stmt=db.prepare(sql);return {bind(...args){return {run(){return {meta:stmt.run(...args)}}}}}}}
+ const stamp=Math.floor(Date.now()/1000)-5
+ async function post(view){
+   const payload=JSON.stringify(view),signature=sign(null,Buffer.from(payload),privateKey).toString('base64url')
+   const body=JSON.stringify({payload,signature})
+   const res=await worker.fetch(new Request('https://example.invalid/api/snapshot',{method:'POST',headers:{'Content-Type':'application/json','Content-Length':String(body.length)},body}),{...env,DB})
+   assert.equal(res.status,200)
+   return (await res.json()).updated
+ }
+ const read=table=>JSON.parse(db.prepare('SELECT payload FROM '+table+' WHERE slot=1').get().payload)
+ for(const prefix of ['pilot','qa']){
+   const view={scope:prefix+'-v1',stamp,rows:[{amount:250000}]},table=prefix+'_view'
+   assert.ok(await post(view))
+   const warning={scope:prefix+'-stale-v1',stamp:stamp+1}
+   assert.ok(await post(warning))
+   assert.deepEqual(read(table),{...view,stale:1})
+   assert.equal(await post(view),false)
+   assert.ok(await post({...view,stamp:stamp+2}))
+   assert.equal(await post(warning),false)
+   assert.equal(read(table).stale,undefined)
+ }
+ assert.equal(read('pilot_view').scope,'pilot-v1')
+ db.close()
+})
 test('browser without Telegram, invalid proof and unsigned updates denied before DB access',async()=>{
- for(const path of ['/api/pilot','/api/snapshot']){
+ for(const path of ['/api/pilot','/api/qa','/api/snapshot']){
    const make=body=>new Request('https://example.invalid'+path,{method:'POST',headers:{'Content-Type':'application/json','Content-Length':'450'},body:JSON.stringify(body)})
    assert.equal((await worker.fetch(make({initData:proof(),payload:'{}'}),env)).status,403)
    assert.equal((await worker.fetch(new Request('https://example.invalid'+path),env)).status,403)

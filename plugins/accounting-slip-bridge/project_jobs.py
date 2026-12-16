@@ -369,6 +369,11 @@ class Jobs:
                     with closing(sqlite3.connect(self.path)) as db:
                         if (db.execute("SELECT 1 FROM sqlite_master WHERE name='slip_changes'").fetchone()
                                 and db.execute("SELECT 1 FROM slip_changes WHERE done=0").fetchone()):
+                            # The exporter rejects pending moves and flags the previous view.
+                            try:
+                                self.publish()
+                            except Exception:
+                                pass
                             raise Reject("แก้ไขค้างอยู่ ใช้ /job resume เพื่อตรวจและทำต่อ ห้ามส่งสลิปซ้ำ") from None
                     raise
             else:
