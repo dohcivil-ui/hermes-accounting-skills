@@ -197,6 +197,78 @@ def _normalize_slip_date(value, *, buddhist_era=False):
         return None
 
 
+_THAI_MONTHS = {name: i for i, names in enumerate((
+    "มค มกราคม", "กพ กุมภาพันธ์", "มีค มีนาคม", "เมย เมษายน",
+    "พค พฤษภาคม", "มิย มิถุนายน", "กค กรกฎาคม", "สค สิงหาคม",
+    "กย กันยายน", "ตค ตุลาคม", "พย พฤศจิกายน", "ธค ธันวาคม",
+), 1) for name in names.split()}
+_SLIP_DATE_LABEL = re.compile(
+    r"^(?:วันที่(?:ทำรายการ|โอนเงิน|โอน|และเวลา|/เวลา)?|วัน/?เวลา(?:ทำรายการ)?|"
+    r"(?:transaction )?date)(?:\s*[:|]\s*|\s+|$)", re.I)
+
+
+def _pilot_slip_date(value):
+    """Parse one complete bank date, never substituting the upload date."""
+    if not isinstance(value, str):
+        return None
+    value = unicodedata.normalize("NFKC", value).strip()
+    value = re.sub(r"(?:\s*[-–,|]\s*|\s+|T)(?:เวลา\s*)?\d{1,2}:\d{2}(?::\d{2})?\s*(?:น\.?|นาฬิกา|GMT\+7)?$",
+                   "", value).strip()
+    iso = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", value)
+    numeric = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})", value)
+    thai = re.fullmatch(r"(\d{1,2})\s*([ก-๎. ]{2,20}?)\s*(พ\.?ศ\.?|ค\.?ศ\.?)?\s*(\d{4})", value)
+    if iso:
+        year, month, day = map(int, iso.groups())
+    elif numeric:
+        day, month, year = map(int, numeric.groups())
+    elif thai:
+        day, label, era, year = thai.groups()
+        day, year = int(day), int(year)
+        month = _THAI_MONTHS.get(re.sub(r"[. ]", "", label), 0)
+        if era and era.startswith("พ") != (year >= 2543):
+            return None
+    else:
+        return None
+    if 2543 <= year <= 2642:
+        year -= 543
+    if 2000 <= year <= 2099:
+        try:
+            return calendar_date(year, month, day).isoformat()
+        except ValueError:
+            pass
+    return None
+
+
+def _pilot_date_evidence(result, mappings):
+    values = [m["date"] for m in [result] + mappings if m.get("date")]
+    for source in [result] + mappings:
+        texts = [source.get("text"), source.get("raw_ocr_text")]
+        pages = source.get("pages")
+        if isinstance(pages, list):
+            texts.extend(p.get("markdown") for p in pages if isinstance(p, dict))
+        for text in texts:
+            if not isinstance(text, str):
+                continue
+            pending_label = False
+            for line in text.splitlines():
+                clean = unicodedata.normalize("NFKC", line).replace("ํา", "ำ").replace("*", "").strip(" \t#|•")
+                if not clean:
+                    continue
+                value, labeled = _SLIP_DATE_LABEL.subn("", clean)
+                if labeled or pending_label:
+                    if value:
+                        values.append(value)
+                elif re.search(r"\d{1,2}:\d{2}", value) or re.match(r"^\d{1,2}\s*[ก-ฮ]", value):
+                    stamp = re.sub(r"^(?:โอนเงินสำเร็จ|ทำรายการสำเร็จ)\s+", "", value)
+                    if _pilot_slip_date(stamp):
+                        values.append(stamp)
+                pending_label = labeled and not value
+    dates = {_pilot_slip_date(v) for v in values}
+    if len(dates) == 1 and None not in dates:
+        return dates.pop(), False
+    return None, bool(dates)
+
+
 def _structured_date(ocr_result):
     mappings = []
     parsed = ocr_result.get("parsed")
@@ -211,6 +283,8 @@ def _structured_date(ocr_result):
         ):
             if isinstance(candidate, dict):
                 mappings.append(candidate)
+    if os.environ.get("LEKZA_RUNTIME_ENV") == "staging":
+        return _pilot_date_evidence(ocr_result, mappings)
     dates = {
         normalized
         for mapping in mappings
@@ -387,11 +461,14 @@ def _normalize_ocr_result_for_handoff(ocr_result):
             parsed[field] = normalized_text
         else:
             parsed.pop(field, None)
-    normalized_date, _ = _structured_date(ocr_result)
+    normalized_date, ambiguous = _structured_date(ocr_result)
     parsed.pop("date", None)
     if normalized_date is not None:
         parsed["date"] = normalized_date
     rejected = _add_labeled_text_fields(parsed, ocr_result)
+    if ambiguous and os.environ.get("LEKZA_RUNTIME_ENV") == "staging":
+        parsed.pop("date", None)
+        rejected.add("date")
     if rejected:
         normalized["manual_ocr_fields"] = sorted(rejected)
     normalized["parsed"] = parsed
@@ -706,9 +783,10 @@ def _add_extracted_date(ocr_result, image_path, *, ambiguous=False):
         extracted_date = call_akson_date_extraction(image_path)
     except Exception:
         extracted_date = None
-    normalized_date = _normalize_slip_date(
-        extracted_date, buddhist_era=True
-    )
+    if os.environ.get("LEKZA_RUNTIME_ENV") == "staging":
+        normalized_date = _pilot_slip_date(extracted_date)
+    else:
+        normalized_date = _normalize_slip_date(extracted_date, buddhist_era=True)
     if normalized_date is not None:
         parsed["date"] = normalized_date
 

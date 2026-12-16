@@ -566,7 +566,7 @@ class ReportingSheetsReader:
             decoded.append(dict(zip(schema, padded)))
         return decoded
 
-    def read(self):
+    def _read_book(self):
         # Validate both frozen headers before retrieving any report data.
         for title, schema in (("Transactions", TRANSACTIONS_SCHEMA), ("Projects", PROJECTS_SCHEMA)):
             header = self._get(f"{title}!1:1")
@@ -579,6 +579,19 @@ class ReportingSheetsReader:
             self._get("Projects!A:G"), PROJECTS_SCHEMA, "Projects"
         )
         return projects, transactions
+
+    def read(self):
+        path = Path("/data/lekza-staging/state/company-books.json")
+        if (os.environ.get("LEKZA_RUNTIME_ENV") != "staging" or not path.exists()
+                or self.spreadsheet_id != os.environ.get("LEKZA_ACCOUNTING_SPREADSHEET_ID")):
+            return self._read_book()
+        import importlib.util
+        module = Path(__file__).resolve().parents[4] / "plugins/accounting-slip-bridge/company_pilot.py"
+        spec = importlib.util.spec_from_file_location("report_company_pilot", module)
+        routing = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(routing)
+        settings = routing.config(os.environ)
+        return routing.read_books(self, settings)
 
 
 class ArtifactBuilder:

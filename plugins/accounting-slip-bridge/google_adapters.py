@@ -385,6 +385,8 @@ class GoogleSheetsAdapter(_GoogleRestAdapter):
                 }},
             ]
         }
+        if transaction.get("company_id"):
+            self._include_project(transaction, requests_body["requests"])
         write_claim.assert_owner(minimum_valid_seconds=self._timeout + 5)
         response = self._request("post",
             f"{self.API}/{self.spreadsheet_id}:batchUpdate",
@@ -406,7 +408,38 @@ class GoogleSheetsAdapter(_GoogleRestAdapter):
         """Return the unique transaction row, failing if absent or duplicated."""
         return self._find_row(str(uuid.UUID(str(transaction_id))), required=True)
 
+    def _include_project(self, transaction, requests):
+        """Create a missing project in the same atomic batch as its first row."""
+        code, label = transaction["project_id"], transaction["project"]
+        if not code or not label or not code.startswith(transaction["company_id"] + "-"):
+            raise IncompatibleSchemaError("Invalid company project")
+        response = self._request("get", f"{self.API}/{self.spreadsheet_id}/values/Projects!A2:D")
+        if response.status_code != 200:
+            raise GoogleAdapterError("Project lookup failed")
+        matches = []
+        for row in _json_response(response, "Projects").get("values", []):
+            if not row:
+                continue
+            if len(row) < 2:
+                raise IncompatibleSchemaError("Invalid project row")
+            if row[0] == code or row[1].casefold() == label.casefold():
+                matches.append(row)
+        if matches:
+            if (len(matches) != 1 or matches[0][:2] != [code, label]
+                    or len(matches[0]) < 4 or matches[0][3] != "active"):
+                raise IncompatibleSchemaError("Project conflict or inactive project")
+            return
+        data = [code, label, "", "active", transaction["ocr_fields"]["date"],
+                transaction["telegram_user_id"], transaction["created_at"]]
+        requests.insert(0, {"appendCells": {
+            "sheetId": self._sheet_id("Projects"), "fields": "userEnteredValue",
+            "rows": [{"values": [self._cell(value) for value in data]}],
+        }})
+
     def _transactions_sheet_id(self):
+        return self._sheet_id("Transactions")
+
+    def _sheet_id(self, title):
         response = self._request("get",
             f"{self.API}/{self.spreadsheet_id}",
             params={"fields": "sheets.properties(sheetId,title)"},
@@ -417,7 +450,7 @@ class GoogleSheetsAdapter(_GoogleRestAdapter):
         matches = [
             sheet.get("properties", {}).get("sheetId")
             for sheet in payload.get("sheets", []) if isinstance(sheet, dict)
-            if sheet.get("properties", {}).get("title") == "Transactions"
+            if sheet.get("properties", {}).get("title") == title
         ]
         if len(matches) != 1 or not isinstance(matches[0], int):
             raise IncompatibleSchemaError("Transactions sheet identity is incompatible")
@@ -464,7 +497,7 @@ class GoogleSheetsAdapter(_GoogleRestAdapter):
             "transaction_id": transaction_id,
             "reference_no": transaction.get("reference_no", ""),
             "date": transaction_date, "payer": fields.get("payer", ""),
-            "payee": fields.get("payee", ""), "project_id": transaction.get("project_id", ""),
+            "payee": fields.get("payee", ""), "project_id": transaction.get("project_id") or "",
             "project": transaction.get("project", ""), "type": transaction.get("transaction_type", ""),
             "category": transaction.get("category", ""), "amount": amount,
             "note": fields.get("note", ""), "confidence": transaction.get("confidence", ""),

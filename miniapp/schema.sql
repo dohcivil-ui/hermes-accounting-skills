@@ -1,0 +1,1 @@
+CREATE TABLE pilot_view (slot INTEGER PRIMARY KEY CHECK(slot=1), stamp INTEGER NOT NULL, payload TEXT NOT NULL);

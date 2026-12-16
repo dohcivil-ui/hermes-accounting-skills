@@ -2,6 +2,88 @@
 
 ## Staging verification on 2026-12-16
 
+The v0.3.0 staging candidate adds project management and contract values.
+Backed up code, both books' Projects and Transactions ranges and the SQLite
+database before installation. SQLite integrity passed. Both books now have
+Project_Summary and Project_Audit. Projects and Transactions matched their
+pre-install snapshots. Signed export succeeded. After the staging restart,
+Telegram Web opened a synthetic value preview, cancelled it and showed the
+value still unset on reopening. The historical project had no delete action.
+The owner received a project PDF and the chat summary agreed with Dashboard.
+
+Three consecutive runs after integrating the existing PDF vendor loader each
+passed 334 repository tests, four export tests and seven Node tests. One
+opt-in live Google write was skipped each time. Each Worker build matched
+the Telegram pilot deployment. The full close, restore and deletion paths
+were exercised with test doubles. No existing job was closed or deleted.
+Keep this candidate on Staging pending the outstanding checks in ROADMAP.md.
+
+### Earlier company checks
+
+At the end of the pilot check, the two synthetic entries described below
+were removed from the active books. A private SQLite backup passed integrity
+checks and both transaction sheets were backed up and compared before any
+changes. Only the matched rows were cleared. SQLite retains both IDs as
+cancelled for duplicate protection. The remaining confirmed record matched
+its backup, Drive folder, and sheet link. The refreshed Telegram dashboard
+agreed with both books separately and together. Test project definitions and
+historical test files were preserved.
+
+Two owner-only staging spreadsheets and two private slip folders are active.
+Each book has a general project and company-scoped project IDs. The same
+synthetic project name in both books resulted in independent balances.
+The legacy shared workbook and its history were left in place and excluded
+from the company dashboard and reports. SQLite holds the shared staging
+duplicate index. No production resources were changed.
+
+On Telegram Web, two synthetic images with captions went straight to review.
+After confirmation the first book showed THB 100 income. Resending its image
+under the second company triggered a duplicate response. The second image
+had a similar layout and different details. It raised a warning, then recorded
+THB 25 expense after review. The bot query and Dashboard both returned two
+confirmed entries, net THB 75. Each company filter showed one entry.
+The signed snapshot excludes party names, original references and attachments.
+The read endpoint checks Telegram signature, freshness and owner identity.
+The standalone browser prototype still uses only local data.
+
+The private staging bot now displays a persistent Telegram reply keyboard
+below the chat input. Start opens it for the pilot owner. After reloading
+Telegram Web all six buttons were still visible. Clients control keyboard
+visibility. Dashboard remains available.
+All six buttons were clicked in Telegram Web. The slip button showed attachment
+instructions. Recent entries, monthly income, monthly expenses and projects
+agreed with the two confirmed synthetic entries. The new Thai monthly PDF
+opened with one entry per company, THB 100 in, THB 25 out and THB 75 net.
+The SQLite counts were unchanged before and after the six checks, with no
+saves in progress. The reply keyboard has not been verified on a native phone.
+
+The staging slip bridge parses Thai month names and Buddhist or Gregorian
+years. Missing or conflicting dates offer two explicit Bangkok date choices
+and manual input. A pending draft advanced to company selection after date
+recovery without confirmation.
+
+Staging now matches normalized bank display names and private aliases against
+the two books. It proposes direction from the matched side of the transfer,
+then uses the caption, OCR note and consistent confirmed partner history.
+General and Other are review defaults for missing project and category.
+The owner can change either independently. An existing draft reached review
+in Telegram Web without a duplicate or confirmation. Both directions were
+checked for both books without live writes. Local tests passed 326 of 327,
+with the opt-in Google write skipped.
+
+Hermes cron jobs are active for 21:00 daily, Sunday 21:10 and the last
+calendar day at 21:20 Bangkok time. The monthly wrapper runs on days 28–31
+and the report gate checks the actual last day. A daily off-hours run initially
+lacked the bot credential. The wrappers now use the existing local bot setting
+if absent. An off-hours daily retry passed. Scheduled delivery at the target
+times still needs observation. Google OAuth remains in Testing.
+
+Before the Start and date changes, 319 of 320 tests passed with the live Google test skipped.
+The six company integration tests passed again on the staging host before
+activation. The separate Mini App suite passed ten tests.
+
+### Earlier shared-ledger check
+
 The private Telegram test account submitted one synthetic expense, reviewed the
 extracted amount, date, reference, parties, project and category, then confirmed
 once. The SQLite record, Transactions row, Drive object and slip URL matched.
@@ -10,13 +92,8 @@ was issued. Monthly reporting changed from zero to one expense.
 
 After a staging-only update and restart, the current-month PDF opened in
 Telegram with Thai labels and the correct totals. A project query and category
-follow-up agreed with the PDF. This environment uses an older slip bridge with
-a selective labeled-field update. The full branch and pre-OCR ingress ledger
-have not been verified together on that host.
-
-Scheduled delivery remains disabled. Google authorization is time-limited in
-Testing. A company pilot with live data requires separate resources, verified
-access and a durable authorization plan. No Production change was made.
+follow-up agreed with the PDF. This check preceded activation of pre-OCR
+duplicate suppression and the two staging books.
 
 ## Historical baseline from 2026-08-30
 

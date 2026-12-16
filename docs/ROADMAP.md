@@ -10,11 +10,23 @@ not establish completion of all the numbered phases below.
   follow-up and delivery of a Thai current-month PDF on request.
 - Tested locally: income and expense across two projects, scheduled daily,
   weekly and month-end output, replay suppression and duplicate ID rejection.
-- Before real use: isolate company resources from test data, confirm project
-  ownership and access, renew or replace the temporary Google grant, and
-  verify both income and expense on the intended candidate build.
-- Before enabling scheduled messages: confirm the destination and schedule,
-  verify the scheduler clock and record the first delivery and retry behavior.
+- Verified the owner-only Telegram dashboard and both pilot filters against
+  a signed staging snapshot. Browser review and edit history use synthetic
+  local records. Server-side review, conflict handling and audited corrections
+  across the ledger and reporting adapters remain open.
+- Verified separate staging books and folders, same-named projects, caption
+  routing, confirmation, cross-company duplicate suppression, similarity
+  warnings and dashboard refresh. Both company filters agree with chat totals.
+- Verified all six main-chat shortcuts on Telegram Web, including PDF delivery.
+  Check keyboard visibility and recovery with เมนู on native phone clients.
+- Staging exposes contract values, lifetime results and PDF export. Verified
+  a cancelled value preview and preservation of both company books. Before
+  release, exercise confirmed create, value, close, reopen, archive, restore
+  and empty-job deletion in a disposable book with no customer records.
+- Keep synthetic records away from real accounts. Confirm project ownership,
+  arrange durable Google authorization and test representative redacted slips.
+- Staging schedules are active. Verify first automated daily, Sunday and
+  month-end deliveries and retry behavior with the two-book reader.
 - Review the full candidate and its rollback, then follow the release policy
   before any Production deployment. Preserve historical transactions on rollback.
 

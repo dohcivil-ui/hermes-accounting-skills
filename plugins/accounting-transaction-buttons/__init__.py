@@ -24,6 +24,16 @@ _MODULE_CACHE = {}
 _LOG = logging.getLogger("lekza.accounting_transaction_buttons")
 _STARTUP_REBIND_TIMEOUT_SECONDS = 30.0
 _MANUAL_PDF_COMMANDS = frozenset({"/report pdf", "รายงานเดือนนี้ pdf"})
+_CHAT_MENU = (
+    ("📷 ส่งสลิป", "📋 รายการล่าสุด"),
+    ("🟢 รายรับเดือนนี้", "🔴 รายจ่ายเดือนนี้"),
+    ("🏗 โครงการ", "📊 รายงาน PDF"),
+)
+_CHAT_ACTIONS = dict(zip(
+    (label for row in _CHAT_MENU for label in row),
+    ("slip", "recent", "income", "expense", "projects", "pdf"),
+))
+_CHAT_ACTIONS["เมนู"] = "menu"
 
 
 class AdapterCompatibilityError(RuntimeError):
@@ -81,7 +91,7 @@ def _controller_from_environment():
             google.GoogleDriveAdapter.from_environment(token_provider=token_provider),
             google.GoogleSheetsAdapter.from_environment(token_provider=token_provider),
         )
-        _CONTROLLER = wiring.TelegramTransactionController(
+        controller = wiring.TelegramTransactionController(
             flow,
             pipeline,
             projects=projects,
@@ -89,6 +99,24 @@ def _controller_from_environment():
                 os.environ.get("LEKZA_PROMPT_DELIVERY_LEASE_SECONDS", "120")
             ),
         )
+        if runtime_mode == "staging" and Path("/data/lekza-staging/state/company-books.json").exists():
+            pilot = _load_runtime_module("lekza_company_pilot", bridge / "company_pilot.py")
+            settings = pilot.config(os.environ)
+            if not settings:
+                raise ValueError("Staging company routing is unavailable")
+            sync = _load_runtime_module("lekza_company_sync", bridge / "sync_staging.py")
+            job_mod = _load_runtime_module("lekza_jobs", bridge / "project_jobs.py")
+            # Load the same configured PDF dependencies as the monthly report,
+            # even when the first request after a restart is a project PDF.
+            _load_runtime_module("scheduled_reporting", _reporting_scripts_path() / "scheduled_reporting.py")
+            def publish():
+                sync.sync(settings)
+            jobs = job_mod.Jobs(pilot, google, settings, token_provider, store.path, publish)
+            controller = pilot.controller(
+                wiring, google, flow, pipeline, projects, token_provider, settings,
+                publish, jobs=jobs,
+            )
+        _CONTROLLER = controller
     return _CONTROLLER
 
 
@@ -236,6 +264,97 @@ def _run_manual_pdf_report(chat_id, thread_id, message_id):
         artifacts.close()
 
 
+def _menu_keyboard():
+    from telegram import ReplyKeyboardMarkup
+    return ReplyKeyboardMarkup(
+        [list(row) for row in _CHAT_MENU], resize_keyboard=True,
+        is_persistent=True, one_time_keyboard=False,
+    )
+
+
+def _menu_summary(action, now):
+    """Read only the two staging books. Keep chat shortcuts out of slip input."""
+    scripts = _reporting_scripts_path()
+    query = _load_runtime_module(
+        "lekza_menu_queries",
+        scripts.parents[1] / "conversational-accounting-agent/scripts/query_accounting.py",
+    )
+    reporting = _load_runtime_module("scheduled_reporting", scripts / "scheduled_reporting.py")
+    projects, rows = query.build_reader().read()
+    if {p.get("company_id") for p in projects} != {"PILOT-01", "PILOT-02"}:
+        raise ValueError("Company books unavailable")
+    period = reporting.current_month_period(now)
+    report = reporting.aggregate_report("monthly", period, projects, rows)
+    lines = [f"Staging · {period.start:%d/%m/%Y} – {period.end:%d/%m/%Y}"]
+    if action == "recent":
+        dated = [(reporting._transaction_date(r["date"]), i, r)
+                 for i, r in enumerate(rows) if r["status"] == "confirmed"]
+        recent = sorted((item for item in dated if period.start <= item[0] <= period.end),
+                        key=lambda item: (item[0], item[2].get("confirmed_at", ""), item[1]),
+                        reverse=True)[:5]
+        lines.append("รายการล่าสุดเดือนนี้" if recent else "ยังไม่มีรายการที่ยืนยันเดือนนี้")
+        for day, _, row in recent:
+            kind = "รับ" if row["type"] == "income" else "จ่าย"
+            lines.append(f"{day:%d/%m} · {row['project']}\n{kind} {reporting._amount(row['amount']):,.2f} บาท")
+    elif action in ("income", "expense"):
+        label = "รายรับ" if action == "income" else "รายจ่าย"
+        lines.append(f"{label}รวม {getattr(report, action):,.2f} บาท")
+        for project in report.projects:
+            amount = getattr(project, action)
+            if amount:
+                lines.append(f"{project.project_name}\n{amount:,.2f} บาท")
+    elif action == "projects":
+        def outcome(item):
+            label = "กำไร" if item.net > 0 else "ขาดทุน" if item.net < 0 else "เท่าทุน"
+            margin = f" ({100 * item.net / item.income:,.2f}%)" if item.income else ""
+            return f"{label} {abs(item.net):,.2f} บาท{margin}"
+        lines.append("รับหักจ่ายสุทธิเดือนนี้ · " + outcome(report))
+        for project in report.projects:
+            lines.append(f"{project.project_name}\nรับ {project.income:,.2f} · จ่าย {project.expense:,.2f} · " + outcome(project))
+        lines.append("ดูค่างานและกำไรตลอดโครงการใน Dashboard → เลือกชื่อโครงการ")
+    else:
+        raise ValueError("Unknown shortcut")
+    return reporting.chunk_telegram_text("\n\n".join(lines), limit=1900)
+
+
+def _menu_owner(chat, user):
+    _validate_staging_actor(chat, user)
+    path = Path(__file__).resolve().parents[1] / "accounting-slip-bridge/company_pilot.py"
+    pilot = _load_runtime_module("lekza_company_pilot", path)
+    config = pilot.config(os.environ)
+    if not config or chat != user or config["owner"] != user:
+        raise PermissionError("Private staging chat only")
+
+
+async def _chat_shortcut(message, action, chat, user):
+    try:
+        _menu_owner(chat, user)
+    except Exception:
+        _LOG.warning("Staging chat menu unavailable for this actor")
+        return
+    try:
+        if action == "pdf":
+            _validate_report_actor(chat, user)
+            if not message.message_id:
+                raise ValueError("Missing message ID")
+            await asyncio.to_thread(_run_manual_pdf_report, chat, None, str(message.message_id))
+            return
+        if action == "menu":
+            parts = ["เลือกเมนูด้านล่าง หรือกด Dashboard เพื่อดูภาพรวมใน Mini App"]
+        elif action == "slip":
+            parts = ["กดปุ่มแนบไฟล์แล้วเลือกรูปสลิปทดสอบ ใส่คำบรรยาย เช่น\n"
+                     "ชื่อกิจการ | โครงการ ถนน A | ค่าวัสดุ\n"
+                     "ตรวจเลขอ้างอิง ยอดเงิน และกิจการก่อนกดยืนยัน"]
+        else:
+            parts = await asyncio.to_thread(_menu_summary, action, datetime.now(timezone.utc))
+        keyboard = _menu_keyboard()
+        for part in parts:
+            await message.reply_text(part, reply_markup=keyboard, parse_mode=None)
+    except Exception:
+        _LOG.warning("Staging shortcut failed")
+        await message.reply_text("เปิดเมนูนี้ไม่ได้ชั่วคราว กรุณาตรวจแชทก่อนลองอีกครั้ง")
+
+
 def _validate_adapter_class(adapter_cls):
     missing = [
         name
@@ -287,10 +406,59 @@ def _patch_module(mod_name, *, strict=False):
         return True
     original_callback = getattr(adapter_cls, "_handle_callback_query", None)
     original_text = getattr(adapter_cls, "_handle_text_message", None)
+    original_command = getattr(adapter_cls, "_handle_command", None)
+
+    async def job_command(message, raw):
+        chat = str(getattr(message, "chat_id", ""))
+        user = str(getattr(getattr(message, "from_user", None), "id", ""))
+        try:
+            _menu_owner(chat, user)
+        except Exception:
+            return
+        try:
+            result = await asyncio.to_thread(_controller_from_environment().job_service.command, raw, user)
+        except Exception as exc:
+            return await message.reply_text(str(exc) if type(exc).__name__ == "Reject"
+                                            else "เปิดโครงการไม่ได้ กรุณาตรวจคำสั่งหรือเปิด Dashboard ใหม่")
+        if isinstance(result, bytes):
+            return await message.reply_document(document=result, filename="LekzaWorks-project.pdf")
+        return await message.reply_text(result["text"], reply_markup=_rows(mod, result)
+                                        if result.get("buttons") else None, parse_mode=None)
+
+    async def handle_command(self, update, context, _original=original_command):
+        message = getattr(update, "message", None) or getattr(update, "effective_message", None)
+        raw = (getattr(message, "text", None) or "").strip()
+        command = raw.lower()
+        if os.environ.get("LEKZA_RUNTIME_ENV") == "staging" and (raw == "/job" or raw.startswith(("/job ", "/start job_"))):
+            return await job_command(message, raw)
+        if (os.environ.get("LEKZA_RUNTIME_ENV") == "staging"
+                and command in ("/start", "/start@lekza_hermes_staging_bot", "/menu")):
+            chat = str(getattr(message, "chat_id", None) or "")
+            user = str(getattr(getattr(message, "from_user", None), "id", None) or "")
+            try:
+                _menu_owner(chat, user)
+            except Exception:
+                return await _original(self, update, context)
+            return await _chat_shortcut(message, "menu", chat, user)
+        return await _original(self, update, context)
 
     async def handle_callback(self, update, context, _original=original_callback):
         query = getattr(update, "callback_query", None)
         data = str(getattr(query, "data", "") or "")
+        if data.startswith("job:") and os.environ.get("LEKZA_RUNTIME_ENV") == "staging":
+            chat = str(getattr(getattr(query, "message", None), "chat_id", ""))
+            user = str(getattr(getattr(query, "from_user", None), "id", ""))
+            try:
+                _menu_owner(chat, user)
+            except Exception:
+                return await query.answer(text="เฉพาะเจ้าของบัญชี")
+            await query.answer(text="กำลังตรวจสอบ")
+            try:
+                result = await asyncio.to_thread(_controller_from_environment().job_service.confirm, data, user)
+            except Exception as exc:
+                return await query.message.reply_text(str(exc) if type(exc).__name__ == "Reject"
+                    else "ยังยืนยันผลไม่ได้ กรุณาตรวจ Dashboard ก่อนทำซ้ำ")
+            return await query.edit_message_text(text=result, parse_mode=None)
         if not data.startswith("lk:"):
             return await _original(self, update, context)
         answer = getattr(query, "answer", None)
@@ -349,6 +517,12 @@ def _patch_module(mod_name, *, strict=False):
             bool(text),
         )
         if text:
+            if os.environ.get("LEKZA_RUNTIME_ENV") == "staging" and (text == "/job" or text.startswith(("/job ", "/start job_"))):
+                return await job_command(message, text)
+            if os.environ.get("LEKZA_RUNTIME_ENV") == "staging" and text in _CHAT_ACTIONS:
+                return await _chat_shortcut(
+                    message, _CHAT_ACTIONS[text], str(chat_id_value or ""), str(user_id_value or "")
+                )
             if _is_manual_pdf_command(text):
                 reply = getattr(message, "reply_text", None)
                 try:
@@ -444,6 +618,8 @@ def _patch_module(mod_name, *, strict=False):
 
     setattr(adapter_cls, "_handle_callback_query", handle_callback)
     setattr(adapter_cls, "_handle_text_message", handle_text)
+    if callable(original_command) and os.environ.get("LEKZA_RUNTIME_ENV") == "staging":
+        setattr(adapter_cls, "_handle_command", handle_command)
     setattr(adapter_cls, "send_lekza_transaction_prompt", send_lekza_transaction_prompt)
     setattr(adapter_cls, _PATCH_ATTR, True)
     return True
@@ -555,6 +731,9 @@ def _rebind_registered_handlers(adapter):
         "_handle_text_message": ("text", adapter._handle_text_message),
         "_handle_callback_query": ("callback", adapter._handle_callback_query),
     }
+    if (os.environ.get("LEKZA_RUNTIME_ENV") == "staging"
+            and callable(getattr(adapter, "_handle_command", None))):
+        replacements["_handle_command"] = ("command", adapter._handle_command)
     for group in handlers.values():
         for handler in group:
             callback = getattr(handler, "callback", None)
@@ -571,7 +750,8 @@ def _rebind_registered_handlers(adapter):
                 raise AdapterCompatibilityError(
                     f"Hermes Telegram registered {kind} handler cannot be rebound"
                 ) from exc
-            rebound[kind] += 1
+            if kind in rebound:
+                rebound[kind] += 1
     _LOG.info(
         "Lekza Telegram registered handler rebind text=%s callback=%s",
         rebound["text"],
@@ -721,7 +901,9 @@ def handoff_ocr_result(
     _validate_staging_actor(actor["chat_id"], actor["telegram_user_id"])
     tenant_id = str(os.environ.get("LEKZA_TENANT_ID") or actor["chat_id"])
     controller = _controller_from_environment()
+    caption = str(getattr(event, "text", "") or getattr(event, "caption", "") or "")
     record = controller.begin_from_ocr(
+        **({"caption": caption[:512]} if getattr(controller, "company_pilot", False) else {}),
         tenant_id=tenant_id,
         chat_id=actor["chat_id"],
         thread_id=getattr(source, "thread_id", None),

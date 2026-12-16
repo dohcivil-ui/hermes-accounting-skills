@@ -1,0 +1,110 @@
+"""Owner-scoped staging export. No secrets, personal names or slip links in output."""
+import base64
+from copy import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import time
+from contextlib import closing
+
+import requests
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+
+def guard(value):
+    if not value:
+        raise ValueError("staging export rejected")
+
+
+def summarize(projects, transactions, owned, reporting):
+    companies = {p["company_id"]: p["company_name"] for p in projects}
+    guard(set(companies) == {"PILOT-01", "PILOT-02"})
+    names = {p["project_id"]: p["job_name"] for p in projects}
+    parent = {p["project_id"]: p["company_id"] for p in projects}
+    guard(len(names) == len(projects) and all(k.startswith(v + "-") for k,v in parent.items()))
+    rows = []
+    seen = set()
+    for t in transactions:
+        if t["status"] != "confirmed":
+            continue
+        code = t["project_id"]
+        guard(code in parent and parent[code] == t["company_id"])
+        identity = t["transaction_id"]
+        guard(identity and owned.get(identity) == (parent[code], code) and identity not in seen)
+        seen.add(identity)
+        cents = reporting._amount(t["amount"]) * 100
+        guard(0 < cents <= 999999999999 and cents % 1 == 0 and t["type"] in ("income", "expense"))
+        short_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
+        rows.append(dict(id=short_id, ref="LK-" + short_id[:8], project=code,
+                         date=reporting._transaction_date(t["date"]).isoformat(),
+                         amount=int(cents), category=t["category"] or "-", type=t["type"],
+                         confirmed=True, note="", payer="-", payee="-"))
+    return dict(scope="pilot-v1", stamp=int(time.time()), rows=rows, names=names,
+                companies=companies, parent=parent)
+
+
+def add_jobs(view, reader, settings, history, job_module):
+    jobs = {}
+    for co, book in settings["books"].items():
+        scoped = copy(reader)
+        scoped.spreadsheet_id = book["sheet"]
+        data = scoped._get("Project_Summary!A:N")
+        guard(data and tuple(data[0]) == job_module.SUMMARY)
+        for row in data[1:]:
+            if not row:
+                continue
+            pid, name, state, value = row[:4]
+            guard(pid not in jobs and view["parent"][pid] == co and view["names"][pid] == name)
+            guard(state in job_module.STATES)
+            jobs[pid] = dict(state=state, value=job_module.cents(value) if value != "" else None,
+                             closed=row[13] if len(row) > 13 else "",
+                             canDelete=state == "active" and name != "ส่วนกลาง" and pid not in history)
+    guard(jobs.keys() == view["names"].keys())
+    view["jobs"] = jobs
+
+
+def sync(settings=None):
+    e = os.environ
+    root = Path("/data/lekza-staging")
+    guard(e["LEKZA_RUNTIME_ENV"] == "staging" and e["LEKZA_STAGING_DATA_ROOT"] == str(root))
+    guard(root.resolve(strict=True) == root)
+    uid = e["LEKZA_STAGING_TELEGRAM_USER_IDS"]
+    guard(uid.isdecimal() and uid == e["LEKZA_STAGING_TELEGRAM_CHAT_IDS"])
+    guard(settings and uid == settings["owner"] and e["LEKZA_STAGING_TELEGRAM_BOT_IDS"] == settings["bot"])
+    digest = hashlib.sha256(("lekza-tg-pilot-261216/" + settings["bot"] + "/" + uid).encode())
+    guard(digest.hexdigest() == settings["owner_check"])
+    db = root / "state/transactions.db"
+    signing_key = root / "state/mini-dashboard-signing.key"
+    guard(str(db) == e["LEKZA_TRANSACTION_STATE_DB"] and db.resolve(strict=True) == db)
+    guard(signing_key.resolve(strict=True) == signing_key)
+    sys.path.insert(0, "/data/skills/accounting/conversational-accounting-agent/scripts")
+    import query_accounting as q
+    reader = q.build_reader()
+    projects, tx = reader.read()
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        owned = {row[0]: row[1:] for row in conn.execute(
+            "SELECT transaction_id, company_id, project_id FROM transaction_state WHERE telegram_user_id=? AND chat_id=? AND current_state=?",
+            (uid, uid, "confirmed"))}
+        history = {r[0] for r in conn.execute("SELECT DISTINCT project_id FROM transaction_state")}
+    history.update(t["project_id"] for t in tx)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import project_jobs
+    payload = summarize(projects, tx, owned, q._reporting_module())
+    add_jobs(payload, reader, settings, history, project_jobs)
+    view = json.dumps(payload, ensure_ascii=True)
+    sig = Ed25519PrivateKey.from_private_bytes(signing_key.read_bytes()).sign(view.encode())
+    res = requests.post("https://lekzaworks-tg-pilot-261216.suriya-p99.chatgpt.site/api/snapshot",
+                        json=dict(payload=view, signature=base64.urlsafe_b64encode(sig).decode()),
+                        timeout=20, allow_redirects=False)
+    guard(res.status_code == 200 and res.json().get("updated") is True)
+
+
+if __name__ == "__main__":
+    try:
+        import company_pilot
+        sync(company_pilot.config(os.environ))
+    except Exception:
+        sys.exit("Staging sync failed")

@@ -14,6 +14,32 @@ SPEC.loader.exec_module(BRIDGE)
 
 
 class LabeledOCRTests(unittest.TestCase):
+    @patch.dict("os.environ", {"LEKZA_RUNTIME_ENV":"staging"})
+    def test_pilot_bank_date(self):
+        for line in ("โอนเงินสำเร็จ\n**5 ก.ย. 2569 - 12:34 น.**",
+                     "วันที่โอนเงิน: ๕ กันยายน พ.ศ. ๒๕๖๙", "Date\n05/09/2026",
+                     "| วันที่ | 5 ก. ย. 2569 |", "วันที่ 05/09/2569 เวลา 12:34:56",
+                     "โอนเงินสำเร็จ\n5 ก.ย. 2569\n12:34 น."):
+            with self.subTest(line=line), patch.object(BRIDGE, "call_akson_date_extraction") as call:
+                result = BRIDGE._normalize_ocr_result_for_handoff(
+                    {"raw_response":{"pages":[{"markdown":line}]}})
+                BRIDGE._add_extracted_date(result, None)
+                call.assert_not_called()
+                self.assertEqual(result["parsed"]["date"], "2026-09-05")
+        for scalar in ("05/09/2026", "05/09/2569", "5 ก.ย. 2569", "2026-09-05"):
+            result = {"parsed":{}}
+            with patch.object(BRIDGE, "call_akson_date_extraction", return_value=scalar):
+                BRIDGE._add_extracted_date(result, None)
+                self.assertEqual(result["parsed"]["date"], "2026-09-05")
+
+    @patch.dict("os.environ", {"LEKZA_RUNTIME_ENV":"staging"})
+    def test_pilot_does_not_invent_or_override_dates(self):
+        for data in ({"text":"วันที่ 31 ก.พ. 2569"}, {"text":"วันที่ 05/09/69"},
+                     {"text":"หมายเหตุ 5 ก.ย. 2569 12:34"}, {},
+                     {"parsed":{"date":"2026-09-01"},"text":"5 ก.ย. 2569 12:34"}):
+            result = BRIDGE._normalize_ocr_result_for_handoff(data)
+            self.assertNotIn("date", result["parsed"])
+
     def extract(self, text, parsed=None):
         original = {"raw_ocr_text": text, "parsed": parsed or {}}
         before = copy.deepcopy(original)

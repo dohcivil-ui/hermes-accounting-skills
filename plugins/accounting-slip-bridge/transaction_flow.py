@@ -48,6 +48,8 @@ MUTABLE_STATE_COLUMNS = {
     "needs_reference",
     "needs_amount",
     "project",
+    "company_id",
+    "project_id",
     "transaction_type",
     "category",
     "selected_user_id",
@@ -323,6 +325,8 @@ class SQLiteStateStore:
         )
         self._connection.commit()
         migrations = {
+            "company_id": "TEXT",
+            "project_id": "TEXT",
             "drive_upload_id": "TEXT",
             "sheets_claim_owner": "TEXT",
             "sheets_claim_expires_at": "TEXT",
@@ -1102,6 +1106,7 @@ class TransactionFlow:
         telegram_user_id,
         source_image_path,
         ocr_result,
+        require_company=False,
     ):
         source_path = self._validate_source_path(source_image_path)
         parsed = dict(ocr_result.get("parsed") or {})
@@ -1158,6 +1163,7 @@ class TransactionFlow:
             {
                 "transaction_id": transaction_id,
                 "tenant_id": str(tenant_id),
+                "company_id": "" if require_company else None,
                 "platform": str(platform),
                 "chat_id": str(chat_id),
                 "thread_id": None if thread_id is None else str(thread_id),
