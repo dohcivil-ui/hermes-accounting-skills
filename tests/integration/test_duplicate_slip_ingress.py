@@ -35,6 +35,14 @@ class DuplicateSlipIngressTests(unittest.TestCase):
         self.ledger = self.module.OcrIngressLedger(self.db_path, lease_seconds=5)
         self.calls = 0
 
+    def test_ingress_only_persists_known_manual_field_names(self):
+        clean = self.module._sanitized_ocr_result(
+            {"manual_ocr_fields": ["payee", "date", "synthetic text", "date"]},
+            "synthetic", None,
+        )
+        self.assertEqual(clean["manual_ocr_fields"], ["date", "payee"])
+        self.assertEqual(self.module._sanitized_ocr_result(clean, "synthetic", None), clean)
+
     def tearDown(self):
         self.ledger.close()
         self.temp.cleanup()

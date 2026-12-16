@@ -108,7 +108,7 @@ def _period(period_name, now, reporting):
     return reporting.ReportingPeriod(period_name, start, today, f"{start}_{today}")
 
 
-def _resolve_project(project_rows, requested):
+def _resolve_project(project_rows, requested, identity=None):
     if requested is None:
         return None
     needle = _key(requested)
@@ -117,6 +117,14 @@ def _resolve_project(project_rows, requested):
     # Returned context carries the canonical ID. Resolve it before name aliases
     # or case-insensitive matches so a follow-up retains the selected identity.
     requested_id = str(requested).strip()
+    if identity is not None:
+        for row in project_rows:
+            project_id = str(row.get("project_id") or "").strip()
+            name = str(row.get("project_name") or "").strip()
+            if ((identity == "id" and project_id == requested_id)
+                    or (identity == "name" and not project_id and name == requested_id)):
+                return {"project_id": project_id, "project_name": name}
+        raise AccountingQueryError("Previous project unavailable; select the project again")
     for row in project_rows:
         project_id = str(row.get("project_id") or "").strip()
         if project_id and requested_id == project_id:
@@ -190,6 +198,7 @@ def _effective_request(request, previous_context):
         "period": period_name,
         "metric": metric,
         "project": inherited("project"),
+        "project_identity": None if "project" in request else previous.get("project_identity"),
         "party": inherited("party"),
         "party_role": party_role,
     }
@@ -247,6 +256,7 @@ def _context(effective, selected):
         "project": (
             selected["project_id"] or selected["project_name"]
         ) if selected else None,
+        "project_identity": ("id" if selected["project_id"] else "name") if selected else None,
         "party": _text(effective["party"]) or None,
         "party_role": effective["party_role"],
     }
@@ -409,7 +419,7 @@ class AccountingQueryEngine:
             "conversational", period, project_rows,
             () if count_projects else transaction_rows,
         )
-        selected = _resolve_project(project_rows, effective["project"])
+        selected = _resolve_project(project_rows, effective["project"], effective["project_identity"])
         if count_projects:
             return {
                 "ok": True,

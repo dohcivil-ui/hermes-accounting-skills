@@ -143,6 +143,51 @@ class ReportingSheetsReaderTests(unittest.TestCase):
         self.assertEqual(len(sender.sent), 1)
         self.assertIn("363.00", sender.sent[0][2])
 
+    def test_duplicate_confirmed_id_stops_delivery_before_any_message(self):
+        session = ReadOnlySheetsSession(reporting)
+        session.transactions.append(list(session.transactions[1]))
+        reader = reporting.ReportingSheetsReader("sheet-1", lambda: "token", session=session)
+        sender = FakeSender()
+        with tempfile.TemporaryDirectory() as directory:
+            runner = reporting.ReportRunner(
+                reader, sender, reporting.DeliveryLedger(Path(directory) / "ledger.sqlite3"),
+                FakeArtifacts(directory), destination="telegram:synthetic-chat",
+            )
+            with self.assertRaisesRegex(reporting.MalformedSheetRowError, "duplicate"):
+                runner.run("daily", datetime(2026, 9, 3, 14, 0, tzinfo=timezone.utc))
+            self.assertEqual(sender.sent, [])
+            session.transactions.pop()
+            self.assertEqual(runner.run(
+                "daily", datetime(2026, 9, 3, 14, 0, tzinfo=timezone.utc)
+            ).delivered, 1)
+
+    def test_two_projects_and_both_directions_survive_scheduled_replay(self):
+        session = ReadOnlySheetsSession(reporting)
+        session.transactions[1][2] = "2026-05-31"  # Sunday and the last day of May.
+        for tx_id, project_id, name, amount in (
+            ("tx-2", "p1", "บ้าน", "10.25"), ("tx-3", "p2", "โกดัง", "40.75")
+        ):
+            expense = list(session.transactions[1])
+            expense[:2] = [tx_id, "ref-" + tx_id]
+            expense[5:10] = [project_id, name, "expense", "materials", amount]
+            session.transactions.append(expense)
+        reader = reporting.ReportingSheetsReader("sheet-1", lambda: "token", session=session)
+        sender = FakeSender()
+        now = datetime(2026, 5, 31, 14, 20, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as directory:
+            runner = reporting.ReportRunner(
+                reader, sender, reporting.DeliveryLedger(Path(directory) / "ledger.sqlite3"),
+                FakeArtifacts(directory), destination="telegram:synthetic-chat",
+            )
+            for kind, expected in (("daily", 1), ("weekly", 2), ("monthly", 3)):
+                before = len(sender.sent)
+                self.assertEqual(runner.run(kind, now).delivered, expected)
+                message = sender.sent[before][2]
+                for value in ("บ้าน", "โกดัง", "489.75", "-40.75", "449.00"):
+                    self.assertIn(value, message)
+                self.assertEqual(runner.run(kind, now).skipped, expected)
+                self.assertEqual(len(sender.sent), before + expected)
+
     def test_malformed_confirmed_sheet_row_fails_before_delivery(self):
         session = ReadOnlySheetsSession(reporting)
         session.transactions[1][9] = "not-a-number"

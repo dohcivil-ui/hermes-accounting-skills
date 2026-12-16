@@ -1,5 +1,23 @@
 # Lekza Master Roadmap
 
+## Company pilot checkpoint — 2026-12-16
+
+The G2 rollout is a separate acceptance track within this roadmap. It does
+not establish completion of all the numbered phases below.
+
+- Verified on Staging with synthetic data: Telegram slip review, one expense
+  confirmation, SQLite/Sheets/Drive reconciliation, project totals, category
+  follow-up and delivery of a Thai current-month PDF on request.
+- Tested locally: income and expense across two projects, scheduled daily,
+  weekly and month-end output, replay suppression and duplicate ID rejection.
+- Before real use: isolate company resources from test data, confirm project
+  ownership and access, renew or replace the temporary Google grant, and
+  verify both income and expense on the intended candidate build.
+- Before enabling scheduled messages: confirm the destination and schedule,
+  verify the scheduler clock and record the first delivery and retry behavior.
+- Review the full candidate and its rollback, then follow the release policy
+  before any Production deployment. Preserve historical transactions on rollback.
+
 ## Roadmap gates
 
 - Phase 0 establishes the approved Hostinger runtime snapshot as the baseline for the initial sync.

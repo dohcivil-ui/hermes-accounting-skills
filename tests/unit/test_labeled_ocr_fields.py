@@ -40,6 +40,21 @@ class LabeledOCRTests(unittest.TestCase):
         self.assertEqual(self.extract("Amount: 7.25\nDate: 2026-09-18\n"
                                       "Payer: Other\nPayee: Other", fields), fields)
 
+    def test_missing_party_cannot_consume_next_labeled_line(self):
+        self.assertEqual(self.extract("Payer\nPayee Demo Shop"), {"payee": "Demo Shop"})
+        self.assertEqual(self.extract("ผู้โอน\nผู้รับเงิน ร้านทดลอง"), {"payee": "ร้านทดลอง"})
+
+    def test_ambiguous_fields_are_not_refilled_by_second_pass(self):
+        result = BRIDGE._normalize_ocr_result_for_handoff({
+            "text": "Date: 2026-09-18\nDate: 2026-09-19\nPayee: One\nPayee: Two"
+        })
+        with patch.object(BRIDGE, "call_akson_date_extraction", return_value="2026-09-18"), \
+             patch.object(BRIDGE, "call_akson_party_note_extraction",
+                          return_value={"payee": "One", "payer": "Sender"}):
+            BRIDGE._add_extracted_date(result, "synthetic")
+            BRIDGE._add_extracted_party_note(result, "synthetic")
+        self.assertEqual(result["parsed"], {"payer": "Sender"})
+
     def test_conflicting_values_remain_missing(self):
         self.assertEqual(self.extract("Amount: 1\nAmount: 2\nDate: 2026-09-18\n"
                                       "Date: 2026-09-19\nPayee: One\nPayee: Two"), {})

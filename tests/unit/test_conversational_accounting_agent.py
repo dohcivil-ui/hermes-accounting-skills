@@ -216,6 +216,35 @@ class ConversationalAccountingAgentTests(unittest.TestCase):
                 self.assertEqual(result["result"]["value"], "75.00")
                 self.assertEqual(result["context"]["project"], project_id or "Legacy Job")
 
+    def test_duplicate_confirmed_id_blocks_reports_and_queries(self):
+        self.transactions.append(dict(self.transactions[0]))
+        with self.assertRaisesRegex(self.engine._reporting.MalformedSheetRowError, "duplicate"):
+            self.engine.query({"intent": "totals"}, now=self.now)
+
+    def test_missing_context_id_never_falls_back_to_similar_name(self):
+        context = self.engine.query(
+            {"intent": "totals", "project": "P-AIRPORT"}, now=self.now
+        )["context"]
+        self.projects.pop(0)
+        self.projects[0]["project_name"] = "P-AIRPORT New"
+        self.transactions[:] = [self.transactions[2]]
+        for intent in ("follow_up", "explain"):
+            with self.assertRaises(self.module.AccountingQueryError):
+                self.engine.query({"intent": intent, "previous_context": context}, now=self.now)
+
+    def test_idless_project_name_does_not_turn_into_another_projects_id(self):
+        self.projects[0].update(project_id="", project_name="North Yard")
+        self.projects[1]["project_id"] = "North Yard"
+        for row in self.transactions:
+            if row["project_id"] == "P-AIRPORT":
+                row.update(project_id="", project="North Yard")
+        context = self.engine.query(
+            {"intent": "totals", "project": "North"}, now=self.now
+        )["context"]
+        result = self.engine.query({"intent": "follow_up", "previous_context": context},
+                                   now=self.now)
+        self.assertEqual(result["result"]["expense"], "1500.00")
+
     def test_totals_count_includes_both_types_for_every_metric(self):
         for metric, value in (
             ("expense", "1500.00"), ("income", "5000.00"),

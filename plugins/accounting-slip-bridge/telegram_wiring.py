@@ -614,6 +614,7 @@ class TelegramTransactionController:
                 f"หมวด: {display(category_labels.get(category, category))}",
                 f"ผู้โอน: {display(fields.get('payer'))}",
                 f"ผู้รับเงิน: {display(fields.get('payee'))}",
+                f"หมายเหตุ: {display(fields.get('note'))}",
                 "ยังไม่ได้บันทึก กรุณาตรวจสอบก่อนกดคอนเฟิร์ม",
             ])
         labels = {

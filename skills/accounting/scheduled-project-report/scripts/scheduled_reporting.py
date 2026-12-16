@@ -315,6 +315,7 @@ def aggregate_report(report_type, period, project_rows, transaction_rows):
             by_id[project_id] = project
         by_name[project_name] = project
 
+    confirmed_ids = set()
     for row in transaction_rows:
         status = row.get("status")
         if not isinstance(status, str) or not status.strip():
@@ -327,6 +328,11 @@ def aggregate_report(report_type, period, project_rows, transaction_rows):
         transaction_date = _transaction_date(row.get("date"))
         if not period.start <= transaction_date <= period.end:
             continue
+        transaction_id = str(row.get("transaction_id") or "").strip()
+        if transaction_id:
+            if transaction_id in confirmed_ids:
+                raise MalformedSheetRowError("Transactions contains a duplicate confirmed ID")
+            confirmed_ids.add(transaction_id)
         transaction_type = row.get("type")
         if transaction_type not in {"income", "expense"}:
             raise MalformedSheetRowError("Confirmed transaction type must be income or expense")
