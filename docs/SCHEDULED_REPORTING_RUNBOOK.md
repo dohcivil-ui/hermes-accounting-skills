@@ -44,8 +44,13 @@ Restrict the ledger and archive directories to the runtime user.
 
 ## On-demand current-month PDF
 
-An authorized user in `LEKZA_REPORT_TELEGRAM_CHAT_ID` may send `/report pdf`
-or `รายงานเดือนนี้ pdf`. The response contains the Bangkok current calendar
+An authorized user in `LEKZA_REPORT_TELEGRAM_CHAT_ID` can send
+`รายงานเดือนนี้ pdf`. This text command was verified in the private Staging
+chat on 2026-12-16. The plugin also recognizes `/report pdf` as text, but
+the deployed Hermes command router rejected that slash command before it
+reached the text handler. Use the Thai command for the pilot.
+
+The response contains the Bangkok current calendar
 month from day 1 through today. It uses a message-scoped delivery identity and a
 transient PDF, so replaying the same Telegram message is suppressed without
 touching the scheduled month-end PDF archive or delivery identity.
