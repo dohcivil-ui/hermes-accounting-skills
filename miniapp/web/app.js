@@ -25,7 +25,7 @@ const dateTH=(s,year=true)=>new Date(s).toLocaleDateString('th-TH',{day:'numeric
 const now=Ledger.today
 const cats=['ค่าวัสดุ','ค่าแรง','ค่าน้ำมัน','ค่าขนส่ง','ค่าจ้างเหมา','รับเงินงวด','อื่น ๆ']
 const names={'PILOT-01':'โครงการทดลอง 01','PILOT-02':'โครงการทดลอง 02'}
-const labels={income:'รายรับ',expense:'รายจ่าย',net:'คงเหลือสุทธิ',date:'วันที่',amount:'จำนวนเงิน',type:'ประเภท',ref:'เลขอ้างอิง',project:'โครงการ',category:'หมวด',payer:'ผู้จ่าย',payee:'ผู้รับ',note:'หมายเหตุ',confirmed:'สถานะ'}
+const labels={company:'กิจการ',income:'รายรับ',expense:'รายจ่าย',net:'คงเหลือสุทธิ',date:'วันที่',amount:'จำนวนเงิน',type:'ประเภท',ref:'เลขอ้างอิง',project:'โครงการ',category:'หมวด',payer:'ผู้จ่าย',payee:'ผู้รับ',note:'หมายเหตุ',confirmed:'สถานะ'}
 const status=b=>b?'ยืนยันแล้ว':'รอยืนยัน'
 const sample=()=>{
   const rows=[]
@@ -109,7 +109,7 @@ function heading(){
 const states={active:'เปิดงาน',closed:'ปิดงานแล้ว',archived:'ในคลัง'}
 function outcome(net,base){
   const percent=base?' · '+(100*net/base).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})+'%':''
-  return `<b class="${net<0?'loss':net?'gain':''}">${net<0?'ขาดทุน':net?'กำไร':'เท่าทุน'} ฿${fmt(Math.abs(net))}${percent}</b>`
+  return `<b class="${net<0?'loss':net?'gain':''}">${net>0?'+':''}฿${fmt(net)}${percent}</b>`
 }
 function lifetime(id){
   const t=Ledger.totals(rows.filter(r=>r.project===id)), value=jobs[id]?.value
@@ -120,12 +120,12 @@ function lifetime(id){
   ${names[id]==='ส่วนกลาง'?'':`<div>ค่างานตามสัญญา <b>${value?'฿'+fmt(value):'ยังไม่ระบุ'}</b></div>
   ${value?`<div>${balance<0?'รับเกิน':'เหลือรับ'} <b>฿${fmt(Math.abs(balance))}</b></div>
   <div class="contract">ผลตามสัญญา ${outcome(value-t.expense,value)}</div>
-  <small>ค่างานหักรายจ่ายที่บันทึกแล้ว · อัตรากำไรคิดจากค่างาน</small>`:''}`}</div>`
+  <small>ค่างานหักรายจ่ายที่บันทึกแล้ว · ผลอาจเปลี่ยนหากต้นทุนยังไม่ครบ</small>`:''}`}</div>`
 }
 function breakdown(subset){
   const all=Object.entries(projectNames()).filter(([id])=>!project||id===project)
   const count=all.filter(([id])=>jobs[id]?.state==='archived').length
-  return `<div class="panel breakdown"><div class="row"><h2>กำไรขาดทุนรายโครงการ</h2>${Object.keys(jobs).length?button('createJob','+ สร้าง','link'):''}</div>
+  return `<div class="panel breakdown"><div class="row"><h2>เงินสดสุทธิรายโครงการ</h2>${Object.keys(jobs).length?button('createJob','+ สร้าง','link'):''}</div>
   <small>รับหักจ่ายที่ยืนยันแล้วในช่วงที่เลือก · แตะชื่อเพื่อดูตลอดโครงการ</small>
   ${count&&!project?button('archiveList',showArchive?'ซ่อนคลัง':'แสดงคลัง ('+count+')','link'):''}
   ${all.filter(([id])=>project||showArchive||jobs[id]?.state!=='archived').map(([id,label])=>{
@@ -169,7 +169,7 @@ function sendJob(op,id){
 function dashboard(summaryOnly=false){
   const list=getRows(), subset=Ledger.range(list,period), total=Ledger.totals(subset)
   const pending=list.filter(r=>!r.confirmed).length
-  return `<div class="toolbar"><div class="switch">${Object.entries({today:'วันนี้',week:'สัปดาห์',month:'เดือน'}).map(([k,v])=>button('period:'+k,v,k===period?'active':'')).join('')}</div>
+  return `<div class="toolbar"><div class="switch">${Object.entries({today:'วันนี้',week:'7 วัน',month:'เดือน'}).map(([k,v])=>button('period:'+k,v,k===period?'active':'')).join('')}</div>
    <small>${icon('check')} ยืนยันแล้ว ${total.count} รายการ</small></div>
    <div class="cards">${['income','expense','net'].map(k=>`<article class="${k}"><div class="tile">${icon(k)}</div><div><span>${labels[k]}</span><b class="${fmt(total[k]).length>9?'long':''}">฿${fmt(total[k])}</b></div></article>`).join('')}</div>
    ${live?`<div class="cashResult">รับหักจ่ายในช่วงนี้ ${outcome(total.net,total.income)}</div>`:''}
@@ -282,7 +282,7 @@ function review(r){
     <small>${title()} · ${editable?'ตรวจข้อมูลก่อนบันทึก':'อ่านอย่างเดียว'}</small></div></header>
     <div class="reviewGrid"><section>
     ${mode==='demo'&&!fresh?`<div class="panel preview">${slip(original)}<div>${icon('list')}<h3>ต้นฉบับจำลอง</h3><p>ตรวจเทียบข้อมูลก่อนยืนยัน</p>${button('expand','ดูภาพเต็ม','plain')}</div></div>`:`<div class="panel"><h2>${fresh?'กรอกข้อมูลทดสอบ':esc(r.ref)}</h2><p>${editable?'รายการนี้บันทึกในเบราว์เซอร์ ส่งสลิปให้บอตหากต้องการใช้ OCR ของ Staging':'นำเข้าเฉพาะข้อมูลรายการ ไม่มีภาพสลิป'}</p>${tg()}</div>`}
-    ${!fresh&&editable?`<div class="panel"><h2>ประวัติการแก้ไข</h2>${history(r)||'<p>ยังไม่มีการแก้ไข</p>'}</div>`:''}</section>
+    ${!fresh&&(editable||r.history?.length)?`<div class="panel"><h2>ประวัติการแก้ไข</h2>${history(r)||'<p>ยังไม่มีการแก้ไข</p>'}</div>`:''}</section>
     <form class="panel"><fieldset ${editable?'':'disabled'}>
     <label>ประเภท<select name="type">${options({expense:'รายจ่าย',income:'รายรับ'},r.type)}</select></label>
     ${field('amount','inputmode="decimal" placeholder="0.00"',r.amount?(r.amount/100).toFixed(2):'')}

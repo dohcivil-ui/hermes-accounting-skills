@@ -298,6 +298,31 @@ class ReportRunnerDeliveryTests(unittest.TestCase):
         self.assertEqual(second.delivered, 0)
         self.assertEqual([item[0] for item in self.sender.sent], ["text"])
 
+    def test_late_month_end_appears_only_in_next_daily_note(self):
+        row = self.reader._session.transactions[1]
+        row[2], row[17] = "2026-12-31", "2026-12-31T14:05:00Z"
+        for day in ("2026-12-31", "2027-01-01", "2027-01-02"):
+            now = datetime.fromisoformat(day+"T21:12:00+07:00")
+            self.runner().run("daily", now)
+            message = self.sender.sent[-1][2]
+            self.assertIn("ยอด ณ 21:00", message)
+            self.assertEqual("ยืนยันย้อนหลัง" in message, day=="2027-01-01")
+            self.assertNotIn("500.00", message.split("ยืนยันย้อนหลัง")[0])
+            if day=="2027-01-01":
+                self.assertIn("500.00", message)
+                self.assertEqual(0,self.runner(telegram_limit=100).run("daily",now).delivered)
+        self.assertEqual(len(self.sender.sent),3)
+
+    def test_exact_bangkok_cutoff_and_malformed_timestamp(self):
+        row = self.reader._session.transactions[1]
+        row[17] = "2026-09-03T21:00:00+07:00"
+        self.runner().run("daily",datetime.fromisoformat("2026-09-03T21:01:00+07:00"))
+        self.assertIn("500.00",self.sender.sent[-1][2])
+        row[17] = "2026-09-03T21:05:00"
+        with self.assertRaises(reporting.MalformedSheetRowError):
+            self.runner().run("daily",datetime.fromisoformat("2026-09-04T21:00:00+07:00"))
+        self.assertEqual(len(self.sender.sent),1)
+
     def test_weekly_sends_summary_and_html_once(self):
         now = datetime(2026, 9, 6, 14, 10, tzinfo=timezone.utc)
         self.runner().run("weekly", now)

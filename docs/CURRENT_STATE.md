@@ -1,5 +1,23 @@
 # Current State
 
+## Candidate review on 2026-12-16
+
+An isolated Staging QA book exercised create, customer, value, close,
+archive, restore, reopen, loss, overpayment, empty-project deletion and
+confirmation replay. Eleven actions and two synthetic transactions were
+verified. Neither pilot book's Projects or Transactions range changed.
+The active schedules and simulated calendar gates were checked. Actual
+scheduled delivery is a separate check. Manual PDFs do not prove it.
+
+The subsequent PR changes are local test results only. Three consecutive
+runs each passed 344 repository tests with one live write skipped, four
+Mini App export tests and eight Node tests. All Worker builds matched.
+The correction test used real SQLite, simulated Sheets and Drive, Telegram
+rendering, signed-view input fixtures and extraction from a locally generated
+Thai PDF. No live slip was changed and these edits have not been deployed.
+Check Google folder access with the separate personal client before any
+credential cutover. Keep Staging and Production credentials separate.
+
 ## Staging verification on 2026-12-16
 
 The v0.3.0 staging candidate adds project management and contract values.

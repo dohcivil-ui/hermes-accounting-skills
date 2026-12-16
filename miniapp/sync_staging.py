@@ -28,11 +28,13 @@ def summarize(projects, transactions, owned, reporting):
     rows = []
     seen = set()
     for t in transactions:
-        if t["status"] != "confirmed":
+        status = str(t["status"]).strip()
+        identity = str(t["transaction_id"] or "").strip()
+        guard(identity and status in ("confirmed", "deleted"))
+        if status == "deleted":
             continue
         code = t["project_id"]
         guard(code in parent and parent[code] == t["company_id"])
-        identity = t["transaction_id"]
         guard(identity and owned.get(identity) == (parent[code], code) and identity not in seen)
         seen.add(identity)
         cents = reporting._amount(t["amount"]) * 100
@@ -44,6 +46,20 @@ def summarize(projects, transactions, owned, reporting):
                          confirmed=True, note="", payer="-", payee="-"))
     return dict(scope="pilot-v1", stamp=int(time.time()), rows=rows, names=names,
                 companies=companies, parent=parent)
+
+
+def add_changes(view, conn, uid):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='slip_changes'").fetchone():
+        return
+    records = {r["id"]: r for r in view["rows"]}
+    for tid, stamp, old, new, done in conn.execute("""SELECT tid, stamp, before_json, after_json, done
+            FROM slip_changes WHERE actor=? ORDER BY rowid DESC""", (uid,)):
+        guard(done)
+        row = records.get(hashlib.sha256(tid.encode()).hexdigest()[:16])
+        if row:
+            a, b = json.loads(old), json.loads(new)
+            changes = [[k, a[k], b[k]] for k in ("company", "project", "category") if a[k] != b[k]]
+            row.setdefault("history", []).append(dict(time=stamp, actor="เจ้าของบัญชี", changes=changes))
 
 
 def add_jobs(view, reader, settings, history, job_module):
@@ -93,6 +109,8 @@ def sync(settings=None):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import project_jobs
     payload = summarize(projects, tx, owned, q._reporting_module())
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+        add_changes(payload, conn, uid)
     add_jobs(payload, reader, settings, history, project_jobs)
     view = json.dumps(payload, ensure_ascii=True)
     sig = Ed25519PrivateKey.from_private_bytes(signing_key.read_bytes()).sign(view.encode())

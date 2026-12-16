@@ -20,7 +20,8 @@ test('money and dates',()=>{
   assert.equal(L.money('1,200.05'),120005)
   assert.throws(()=>L.save([],{...r,date:'2026-02-29'},'demo'))
   const rows=[r,{...r,date:'2026-12-13'},{...r,date:'2026-12-14'},{...r,date:'2026-11-30'}]
-  for(const [period,count] of [['today',1],['week',2],['month',3]])assert.equal(L.range(rows,period,r.date).length,count)
+  for(const [period,count] of [['today',1],['week',3],['month',3]])assert.equal(L.range(rows,period,r.date).length,count)
+  assert.equal(L.range(['09','10'].map(d=>({...r,date:'2026-12-'+d})),'week',r.date)[0].date,'2026-12-10')
 })
 test('strict frozen import and omitted sensitive columns',()=>{
   const head=L.columns.join(',')+'\r\n'

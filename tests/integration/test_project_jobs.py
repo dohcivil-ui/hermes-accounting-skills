@@ -33,7 +33,7 @@ class ProjectTests(unittest.TestCase):
 
     def test_contract_cash_and_remaining(self):
         other = dict(self.rows[0], project_id=routes.project_id('PILOT-02', 'Site A'))
-        totals = jobs.calculate(self.item, self.rows + [other, dict(other, project_id=PID, status="cancelled")])
+        totals = jobs.calculate(self.item, self.rows + [other, dict(other, project_id=PID, status="deleted")])
         self.assertEqual(totals, dict(income=6000000, expense=7000000, net=-1000000, count=2,
                          cash_margin=-16.67, result=3000000, margin=30, remaining=4000000))
         self.assertEqual(jobs.summary_row(self.item, self.rows)[3:12],

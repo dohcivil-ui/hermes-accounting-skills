@@ -300,6 +300,26 @@ class GoogleDriveAdapter(_GoogleRestAdapter):
             raise GoogleAdapterError("Drive file is missing")
         return result
 
+    def relocate(self, transaction_id, file_id, destination):
+        """Resume an interrupted move only for the same tagged Drive object."""
+        expected = str(uuid.UUID(str(transaction_id)))
+        url = f"{self.API}/files/{urllib.parse.quote(file_id, safe='')}"
+        params = {"fields": "id,webViewLink,appProperties,parents"}
+        response = self._request("get", url, params=params)
+        if response.status_code != 200:
+            raise GoogleAdapterError("Cannot verify slip location")
+        item = response.json()
+        if item.get("parents") == [destination.folder_id]:
+            return destination._validate_file(item, file_id, expected)
+        self._validate_file(item, file_id, expected)
+        if item["parents"] != [self.folder_id]:
+            raise GoogleAdapterError("Unexpected slip parents")
+        reply = self._request("patch", url, json={}, allow_redirects=False, params=dict(
+            params, addParents=destination.folder_id, removeParents=self.folder_id))
+        if reply.status_code != 200:
+            raise GoogleAdapterError("Check slip location before resuming")
+        return destination._validate_file(reply.json(), file_id, expected)
+
     def _get_existing(self, file_id, transaction_id):
         response = self._request("get",
             f"{self.API}/files/{urllib.parse.quote(file_id, safe='')}",
@@ -512,7 +532,8 @@ class GoogleSheetsAdapter(_GoogleRestAdapter):
 class ProductionSavePipeline:
     """Restart-safe coordinator over TransactionFlow's durable checkpoints."""
 
-    def __init__(self, flow, drive, sheets, *, sheets_lease_seconds=120):
+    def __init__(self, flow, drive, sheets, *, sheets_lease_seconds=120, expected_company_id=None):
+        self._company = expected_company_id
         self._flow = flow
         self._drive = drive
         self._sheets = sheets
@@ -524,6 +545,8 @@ class ProductionSavePipeline:
         actor = {"platform": platform, "chat_id": chat_id, "telegram_user_id": telegram_user_id}
         while True:
             record = self._flow.get_transaction(transaction_id, **actor)
+            if record.get("company_id") != self._company:
+                raise IncompatibleSchemaError("Wrong company pipeline")
             state = record["current_state"]
             if state == "confirmed":
                 return record
@@ -547,6 +570,8 @@ class ProductionSavePipeline:
                     raise
                 try:
                     current = self._flow.get_transaction(transaction_id, **actor)
+                    if current.get("company_id") != self._company:
+                        raise IncompatibleSchemaError("Wrong company pipeline")
                     row_identity = self._sheets.append_transaction(
                         current, write_claim=claim
                     )

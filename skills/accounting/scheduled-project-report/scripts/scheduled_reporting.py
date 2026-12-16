@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from html import escape
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -436,6 +437,44 @@ def render_telegram(report):
     return "\n\n".join(sections)
 
 
+def daily_text(period, projects, rows):
+    """A late posting is disclosed once, outside the next day's dated totals."""
+    cutoff = datetime.combine(period.end, datetime.min.time(), BANGKOK).replace(hour=21)
+    current, late, seen = [], [], set()
+    for row in rows:
+        if str(row.get("status")).strip() != "confirmed":
+            current.append(row)  # validate unknown states in aggregate_report
+            continue
+        tid = str(row.get("transaction_id") or "").strip()
+        if tid and tid in seen:
+            raise MalformedSheetRowError("Transactions contains a duplicate confirmed ID")
+        seen.add(tid)
+        raw = str(row.get("confirmed_at") or "").strip()
+        if not raw and not row.get("company_id"):
+            current.append(row)  # historical single-book rows
+            continue
+        try:
+            confirmed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if confirmed.tzinfo is None:
+                raise ValueError
+        except ValueError as exc:
+            raise MalformedSheetRowError("Invalid confirmed_at") from exc
+        if confirmed > cutoff:
+            continue
+        day = _transaction_date(row["date"])
+        if day < period.start and confirmed > cutoff - timedelta(days=1):
+            if row["type"] not in ("income", "expense"):
+                raise MalformedSheetRowError("Unknown transaction type")
+            kind = "รับ" if row["type"] == "income" else "จ่าย"
+            late.append(f"{day:%d/%m/%Y} · {row['project']} · {kind} {_money(_amount(row['amount']))} บาท")
+        current.append(row)
+    report = aggregate_report("daily", period, projects, current)
+    text = "ยอด ณ 21:00 น. เวลาไทย\n" + render_telegram(report)
+    if late:
+        text += "\n\nยืนยันย้อนหลัง · แยกจากยอดวันนี้\n" + "\n".join(late)
+    return report, text
+
+
 def chunk_telegram_text(value, *, limit=4096):
     """Split text deterministically without losing or reordering characters."""
     if not isinstance(value, str) or not value:
@@ -582,7 +621,8 @@ class ReportingSheetsReader:
 
     def read(self):
         path = Path("/data/lekza-staging/state/company-books.json")
-        if (os.environ.get("LEKZA_RUNTIME_ENV") != "staging" or not path.exists()
+        if (os.environ.get("LEKZA_RUNTIME_ENV") != "staging"
+                or not (path.exists() or path.with_name("mini-dashboard-signing.key").exists())
                 or self.spreadsheet_id != os.environ.get("LEKZA_ACCOUNTING_SPREADSHEET_ID")):
             return self._read_book()
         import importlib.util
@@ -591,6 +631,8 @@ class ReportingSheetsReader:
         routing = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(routing)
         settings = routing.config(os.environ)
+        if not settings:
+            raise ReportingError("Staging company configuration unavailable")
         return routing.read_books(self, settings)
 
 
@@ -892,6 +934,16 @@ class DeliveryLedger:
                 )"""
             )
 
+    def freeze_daily(self, period_key, destination, chunks):
+        """Keep chunk boundaries stable even if corrections arrive between retries."""
+        with self._connection() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS daily_text (
+                day TEXT, destination TEXT, chunks TEXT, PRIMARY KEY(day, destination))""")
+            db.execute("INSERT OR IGNORE INTO daily_text VALUES(?,?,?)",
+                       (period_key, destination, json.dumps(list(chunks), ensure_ascii=False)))
+            return json.loads(db.execute("SELECT chunks FROM daily_text WHERE day=? AND destination=?",
+                                         (period_key, destination)).fetchone()[0])
+
     @staticmethod
     def delivery_key(report_type, period_key, destination, artifact_type, chunk_index):
         return "\x1f".join(
@@ -1025,10 +1077,16 @@ class ReportRunner:
     def run(self, report_type, now):
         period = ensure_schedule_due(report_type, now)
         projects, transactions = self._reader.read()
-        report = aggregate_report(report_type, period, projects, transactions)
+        if report_type == "daily":
+            report, text = daily_text(period, projects, transactions)
+            chunks = self._ledger.freeze_daily(period.key, self._destination,
+                chunk_telegram_text(text, limit=self._telegram_limit))
+        else:
+            report = aggregate_report(report_type, period, projects, transactions)
+            chunks = chunk_telegram_text(render_telegram(report), limit=self._telegram_limit)
         delivered = 0
         skipped = 0
-        for index, chunk in enumerate(chunk_telegram_text(render_telegram(report), limit=self._telegram_limit)):
+        for index, chunk in enumerate(chunks):
             sent = self._deliver(
                 report, "telegram_text", index,
                 lambda chunk=chunk: self._sender.send_text(self._destination, chunk),

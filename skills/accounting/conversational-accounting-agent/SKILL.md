@@ -34,6 +34,8 @@ Hermes หรือ Gemini เป็น conversational orchestration layer:
 
 Structured intents ที่รองรับ:
 
+ถ้าถามเฉพาะกิจการ ให้ส่ง `company_id` ที่ตรวจจากสมุดแล้ว และคงค่าใน `previous_context` เมื่อถามต่อ หากเลือกกิจการใหม่ให้ส่ง `project` เป็น null หรือรหัสในกิจการใหม่ หากระบุชื่อไม่ชัดให้ถามก่อนสรุปยอด
+
 - `totals`: ยอดเงินเข้า เงินออก สุทธิ และจำนวนรายการ
 - `project_count`: จำนวนโครงการทั้งหมดและโครงการที่ active
 - `party_summary`: สรุปคนรับเงิน (`payee`), คนโอนเงิน (`payer`) หรือทั้งสองแบบ

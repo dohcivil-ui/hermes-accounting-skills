@@ -10,6 +10,31 @@ python -m unittest discover -s tests -p "test_*.py" -v
 
 ## Baseline scope
 
+For company routing also run `python -B -m unittest miniapp.test_sync` and
+`node --test miniapp/test_ledger.js miniapp/test_telegram.mjs`. Build the Worker
+with `node miniapp/build.mjs <external-output-directory>`.
+
+### Owner correction acceptance
+
+1. Use two isolated synthetic company books with dedicated Drive folders.
+   Start a job worth 100,000 THB. Confirm 60,000 income there and post a
+   70,000 expense under the wrong company, project and category.
+2. Get the masked LK reference from the owner's recent entries and the
+   destination ID from `/job`. Send `/job correct LK-xxxxxxxx PROJECT_ID materials`.
+   Check the before and after values. Cancellation, stale buttons, different
+   actors and closed jobs must leave the books unchanged.
+3. Confirm once. Verify the same file ID in the destination folder, one
+   confirmed ID across the books and an audit in each book. Simulate a lost
+   response after the destination batch. Reports must fail closed until
+   `/job resume` verifies both sides. Neither the file nor the credit is copied.
+4. Refresh Dashboard, check the history and close the job. Reconcile chat,
+   Project_Summary, Dashboard and PDF. Cash is -10,000 THB, the contract
+   less recorded costs is +30,000 THB and 40,000 THB remains receivable.
+   The result depends on cost completeness.
+5. Check that a 21:05 confirmation dated on the prior report day appears
+   once as a separate note at the next 21:00 Bangkok run. Verify that
+   rerunning does not resend and that a transfer stays outside totals.
+
 - Contract: required runtime paths, skill frontmatter, and plugin manifests.
 - Unit: AksonOCR error/success behavior and Telegram button-label behavior.
 - Safety: forbidden runtime artifacts and likely credential assignments.

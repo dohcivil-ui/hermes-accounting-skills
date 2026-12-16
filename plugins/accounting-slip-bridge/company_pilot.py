@@ -46,6 +46,7 @@ def config(env):
     if env.get("LEKZA_RUNTIME_ENV") != "staging" or env.get("LEKZA_STAGING_DATA_ROOT") != str(ROOT):
         return None
     if not CONFIG.exists():
+        check(not CONFIG.with_name("mini-dashboard-signing.key").exists())
         return None
     check(CONFIG.resolve() == CONFIG and Path(env["LEKZA_TRANSACTION_STATE_DB"]).resolve() == ROOT/"state/transactions.db")
     data = json.loads(CONFIG.read_text(encoding="utf8"))
@@ -68,7 +69,9 @@ def unique(values):
 def read_books(reader, settings):
     """Combine owner reports only, preserving each book's canonical project IDs."""
     from copy import copy
-    projects, transactions = [], []
+    path = ROOT/"state/transactions.db"
+    generation = audit_generation(path)
+    projects, transactions, seen = [], [], set()
     for code, book in settings["books"].items():
         scoped = copy(reader)
         scoped.spreadsheet_id = book["sheet"]
@@ -82,9 +85,41 @@ def read_books(reader, settings):
                                  job_name=p["project_name"], project_name=book["name"]+" • "+p["project_name"]))
         check(project_id(code, GENERAL) in catalog)
         for t in entries:
+            tid, status = transaction_key(t)
+            if status == "confirmed":
+                check(tid not in seen)
+                seen.add(tid)
             check(t["project_id"] in catalog and t["project"] == catalog[t["project_id"]])
-            transactions.append(dict(t, company_id=code, project=book["name"]+" • "+t["project"]))
+            transactions.append(dict(t, transaction_id=tid, status=status, company_id=code,
+                                     project=book["name"]+" • "+t["project"]))
+    check(generation == audit_generation(path))
     return projects, transactions
+
+
+def audit_generation(path):
+    """Never expose an in-flight relocation or a mixed two-book snapshot."""
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='slip_changes'").fetchone():
+            return 0
+        count, pending = db.execute("SELECT count(*),sum(done=0) FROM slip_changes").fetchone()
+        check(not pending)
+        return count
+
+
+def transaction_key(t):
+    tid = str(t.get("transaction_id") or "").strip()
+    status = str(t.get("status") or "").strip()
+    check(tid and status in {"deleted", "confirmed"})
+    return tid, status
+
+
+def transfer(books, fields):
+    def matches(field):
+        party = party_key(fields.get(field))
+        return {code for code, book in books.items() if party and party in
+                {party_key(a) for a in (code, book["name"], *book.get("aliases", []),
+                                        *book.get("bank_names", []))}}
+    return any(a != b for a in matches("payer") for b in matches("payee"))
 
 
 def party_key(value):
@@ -189,17 +224,18 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
     refresh = threading.local()
     pipelines = {code: google.ProductionSavePipeline(
         flow, google.GoogleDriveAdapter(book["folder"], provider),
-        google.GoogleSheetsAdapter(book["sheet"], provider)) for code, book in books.items()}
+        google.GoogleSheetsAdapter(book["sheet"], provider), expected_company_id=code)
+        for code, book in books.items()}
 
     class Router:
         def save(self, transaction_id, **actor):
             r = flow.get_transaction(transaction_id, **actor)
             code = r.get("company_id")
-            if code is None:
-                return fallback.save(transaction_id, **actor)
+            check(not transfer(books, r["ocr_fields"]))
             check(code in books and actor["telegram_user_id"] == actor["chat_id"] == settings["owner"])
             check(project_id(code, name(r["project"])) == r["project_id"])
             with serialize_writes(flow._store.path):
+                audit_generation(flow._store.path)
                 if jobs and r["current_state"] != "confirmed":
                     existing = jobs.catalog(code).get(r["project_id"])
                     check(existing["state"] == "active" if existing else r["new_project"])
@@ -292,6 +328,8 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                 ident = wiring.decode_callback(payload)
                 r = flow.get_transaction(ident.transaction_id, **actor)
                 state, action = r["current_state"], ident.action
+                if action != "cancel":
+                    check(not transfer(books, r["ocr_fields"]))
                 if r.get("company_id") is None or action in ("cancel","select_manual","retry","confirm"):
                     if r.get("company_id") is not None and action == "confirm" and state == "waiting_review":
                         check(r["company_id"] in books and r["project_id"] == project_id(r["company_id"], name(r["project"])))
@@ -336,6 +374,7 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
         def handle_manual_input(self, transaction_id, expected_version, text, *, pending_manual_input=None, **actor):
             try:
                 r = flow.get_transaction(transaction_id, **actor)
+                check(not transfer(books, r["ocr_fields"]))
                 if r.get("company_id") is None:
                     return super().handle_manual_input(transaction_id, expected_version, text,
                         pending_manual_input=pending_manual_input, **actor)
@@ -368,6 +407,11 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
             prompt = super().render(transaction_id, **actor)
             r = flow.get_transaction(transaction_id, **actor)
             code = r.get("company_id")
+            if r["current_state"].startswith("waiting_") and transfer(books, r["ocr_fields"]):
+                prompt["text"] = "รอตรวจ · พบการโอนระหว่างกิจการ งดลงรายรับหรือรายจ่ายจนกว่าจะตรวจสอบ"
+                prompt["buttons"] = [dict(label="ยกเลิก", callback_data=wiring.encode_callback(
+                    transaction_id, r["version"], "cancel"))]
+                return prompt
             if code is not None and r["entry_mode"] == "date" and r["current_state"] == "waiting_project":
                 check(prompt["version"] == r["version"])
                 prompt["text"] = ("⚠️ อาจซ้ำกับสลิปเดิม โปรดตรวจสอบ\n" if prompt.get("duplicate_candidate") else "") + (
@@ -411,6 +455,19 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                         button["label"] = "✏️ แก้ไขกิจการและรายการ"
             if r["current_state"] == "confirmed":
                 prompt["text"] += "\nโครงการ · " + r["project"]
+                prompt["text"] += "\nLK-" + hashlib.sha256(transaction_id.encode()).hexdigest()[:8]
+                with closing(sqlite3.connect(flow._store.path.as_uri()+"?mode=ro", uri=True)) as db:
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='ocr_ingress'").fetchone():
+                        usage = [json.loads(item[0]).get("ocr_meter") for item in db.execute(
+                            """SELECT ocr_result_json FROM ocr_ingress WHERE transaction_id=?
+                               AND tenant_id=? AND state='completed' AND ocr_result_json IS NOT NULL""",
+                            (transaction_id, r["tenant_id"]))]
+                        if usage and all(usage):
+                            from decimal import Decimal
+                            prompt["text"] += f"\nOCR {sum(m['calls'] for m in usage)} ครั้ง"
+                            prices = [m.get("estimated_thb") for m in usage]
+                            prompt["text"] += (f" · ประมาณ {sum(map(Decimal,prices))} บาท" if all(prices)
+                                               else " · ยังไม่ได้ระบุราคาต่อครั้ง")
                 if getattr(refresh, "failed", None) == transaction_id:
                     prompt["text"] += "\nบันทึกแล้ว แต่ Dashboard ยังไม่อัปเดต ไม่ต้องส่งซ้ำ"
             return prompt

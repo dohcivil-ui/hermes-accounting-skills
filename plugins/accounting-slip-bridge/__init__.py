@@ -7,6 +7,8 @@ import urllib.parse
 import importlib.util
 import tempfile
 import unicodedata
+from contextvars import ContextVar
+from decimal import Decimal
 from datetime import date as calendar_date
 from pathlib import Path
 
@@ -621,6 +623,24 @@ def _materialize_media(image_path_or_url):
     return local_path
 
 
+_meter = ContextVar("lekza_ocr_calls", default=None)
+
+
+def _akson_post(url, **kwargs):
+    calls = _meter.get()
+    if calls is not None:
+        calls.append("upload" if url.endswith("/upload") else "extract")
+    return requests.post(url, **kwargs)
+
+
+def _usage(calls):
+    rates = [os.getenv("LEKZA_OCR_"+kind.upper()+"_THB") or "" for kind in calls]
+    price = None
+    if rates and all(re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6})?", rate) for rate in rates):
+        price = str(sum(map(Decimal, rates)))
+    return {"calls": len(calls), "estimated_thb": price}
+
+
 def call_akson_amount_extraction(image_path):
     """Return only the requested amount scalar, or None on any failure."""
     api_key = os.getenv("AKSONOCR_API_KEY")
@@ -631,7 +651,7 @@ def call_akson_amount_extraction(image_path):
     try:
         filename = os.path.basename(target_path) or "slip.jpg"
         with open(target_path, "rb") as stream:
-            response = requests.post(
+            response = _akson_post(
                 _AKSON_AMOUNT_EXTRACTION_URL,
                 headers={"X-API-Key": api_key},
                 files={"file": (filename, stream, "image/jpeg")},
@@ -670,7 +690,7 @@ def call_akson_date_extraction(image_path):
     try:
         filename = os.path.basename(target_path) or "slip.jpg"
         with open(target_path, "rb") as stream:
-            response = requests.post(
+            response = _akson_post(
                 _AKSON_AMOUNT_EXTRACTION_URL,
                 headers={"X-API-Key": api_key},
                 files={"file": (filename, stream, "image/jpeg")},
@@ -715,7 +735,7 @@ def call_akson_party_note_extraction(image_path, fields):
     try:
         filename = os.path.basename(target_path) or "slip.jpg"
         with open(target_path, "rb") as stream:
-            response = requests.post(
+            response = _akson_post(
                 _AKSON_AMOUNT_EXTRACTION_URL,
                 headers={"X-API-Key": api_key},
                 files={"file": (filename, stream, "image/jpeg")},
@@ -839,7 +859,7 @@ def call_akson_ocr(image_path_or_url):
                 "model": "AksonOCR-preview",
                 "tokenConfidence": "true"
             }
-            response = requests.post(url, headers=headers, files=files, data=data)
+            response = _akson_post(url, headers=headers, files=files, data=data)
     except Exception as e:
         if temp_downloaded and os.path.exists(temp_downloaded):
             try:
@@ -1045,6 +1065,7 @@ def register(ctx):
                     _add_extracted_date(normalized, target_path)
                 date_extraction_attempted = True
                 normalized["akson_called"] = True
+                normalized["ocr_meter"] = _usage(_meter.get())
                 return normalized
 
             if ingress_enabled:
@@ -1101,6 +1122,7 @@ def register(ctx):
                     return _duplicate_ingress_response(ingress_outcome)
                 if ocr_reader_called:
                     _add_extracted_party_note(ocr_res, target_path)
+                    ocr_res["ocr_meter"] = _usage(_meter.get())
                     telegram_buttons.persist_ocr_ingress_result(
                         ingress_outcome
                     )
@@ -1266,4 +1288,11 @@ def register(ctx):
 
         return None
 
-    ctx.register_hook("pre_gateway_dispatch", pre_gateway_dispatch_hook)
+    def measured(*args, **kwargs):
+        token = _meter.set([])
+        try:
+            return pre_gateway_dispatch_hook(*args, **kwargs)
+        finally:
+            _meter.reset(token)
+
+    ctx.register_hook("pre_gateway_dispatch", measured)

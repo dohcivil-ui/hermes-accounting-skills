@@ -39,7 +39,7 @@ const Ledger = (() => {
     return {...out,net:out.income-out.expense}
   }
   function range(rows,period,end=today()){
-    const start=period==='today'?end:period==='week'?days(end,-((new Date(end).getUTCDay()+6)%7)):period==='month'?end.slice(0,7)+'-01':''
+    const start=period==='today'?end:period==='week'?days(end,-6):period==='month'?end.slice(0,7)+'-01':''
     return rows.filter(r=>!start || (r.date>=start && r.date<=end))
   }
   function csv(text){

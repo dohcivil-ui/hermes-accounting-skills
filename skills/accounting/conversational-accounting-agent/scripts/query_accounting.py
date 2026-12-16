@@ -22,7 +22,7 @@ ALLOWED_METRICS = frozenset({"expense", "income", "net", "all"})
 ALLOWED_PARTY_ROLES = frozenset({"payee", "payer", "both"})
 ALLOWED_REQUEST_FIELDS = frozenset({
     "intent", "period", "metric", "project", "party", "party_role",
-    "previous_context",
+    "previous_context", "company_id",
 })
 
 
@@ -198,6 +198,7 @@ def _effective_request(request, previous_context):
         "period": period_name,
         "metric": metric,
         "project": inherited("project"),
+        "company_id": inherited("company_id"),
         "project_identity": None if "project" in request else previous.get("project_identity"),
         "party": inherited("party"),
         "party_role": party_role,
@@ -250,6 +251,7 @@ def _filtered_rows(transaction_rows, period, selected, reporting, projects):
 
 def _context(effective, selected):
     return {
+        **({"company_id": effective["company_id"]} if effective["company_id"] else {}),
         "intent": effective["intent"],
         "period": effective["period"],
         "metric": effective["metric"],
@@ -414,6 +416,16 @@ class AccountingQueryEngine:
         now = datetime.now(timezone.utc) if now is None else now
         period = _period(effective["period"], now, self._reporting)
         project_rows, transaction_rows = self._reader.read()
+        company = effective["company_id"]
+        if company is not None:
+            project_rows = [p for p in project_rows if p.get("company_id") == company]
+            if not company or not project_rows:
+                raise AccountingQueryError("Unknown company")
+            ids = {p["project_id"] for p in project_rows}
+            if any((r.get("company_id") == company) != (r.get("project_id") in ids)
+                   for r in transaction_rows):
+                raise AccountingQueryError("Company/project conflict")
+            transaction_rows = [r for r in transaction_rows if r.get("company_id") == company]
         count_projects = effective["intent"] == "project_count"
         report = self._reporting.aggregate_report(
             "conversational", period, project_rows,

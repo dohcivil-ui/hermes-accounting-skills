@@ -103,6 +103,18 @@ class ConversationalAccountingAgentTests(unittest.TestCase):
         self.assertEqual(result["grounding"]["matched_transaction_count"], 4)
         self.assertTrue(result["read_only"])
 
+    def test_company_filter_follows_context(self):
+        for row in self.projects + self.transactions:
+            row["company_id"] = "A" if row["project_id"] == "P-AIRPORT" else "B"
+        query = dict(intent="totals", metric="expense", company_id="A")
+        first = self.engine.query(query, now=self.now)
+        self.assertEqual("1500.00", first["result"]["value"])
+        again = self.engine.query(dict(intent="follow_up"), previous_context=first["context"], now=self.now)
+        self.assertEqual(first["result"], again["result"])
+        self.assertEqual("700.00", self.engine.query(dict(query, company_id="B"),now=self.now)["result"]["value"])
+        with self.assertRaises(self.module.AccountingQueryError):
+            self.engine.query(dict(query,company_id="missing"),now=self.now)
+
     def test_conversational_follow_up_inherits_period_and_metric(self):
         first = self.engine.query(
             {"intent": "totals", "period": "today", "metric": "expense"},

@@ -1,5 +1,25 @@
 # Architecture
 
+## Owner-only Staging adjustments
+
+The chat controller previews changes for five minutes. Only the owner can
+confirm a correction. It preserves the original transaction ID, reference,
+amount, date and direction. Each book batches the row, Project_Audit and
+Project_Summary. Cross-book changes mark the original row deleted before
+moving the tagged Drive object and activating its destination row. No Google
+transaction spans both books. SQLite slip_changes fences reporting during
+recovery. Use `/job resume` to reconcile the original ticket after an
+interruption. Never resubmit the receipt. If identity checks fail, reconcile
+the audit, file parent and both books manually before continuing. Keep the
+books exclusive to this writer. Refresh the read-only Mini App after changes.
+
+Daily scheduled text uses the Bangkok cutoff and a persisted chunk list.
+Late rows are a separate note. Older single-book rows without confirmation
+times retain their legacy date behavior. Weekly and monthly totals use slip
+dates. OCR metrics count attempted upload and extraction HTTP calls for a
+successful ingress. Optional LEKZA_OCR_UPLOAD_THB and LEKZA_OCR_EXTRACT_THB
+rates produce an estimate only. Unconfigured pricing stays unknown.
+
 ## Runtime layout
 
 ```text

@@ -75,6 +75,23 @@ class DuplicateSlipIngressTests(unittest.TestCase):
         )
         self.assertEqual((self.calls, replay.status), (1, "duplicate"))
 
+    def test_meter_counts_http_calls_and_no_unconfigured_cost(self):
+        from unittest.mock import patch
+        bridge = load_module("lekza_ocr_meter", INGRESS_PATH.with_name("__init__.py"))
+        with patch.dict("os.environ", {}, clear=True), patch.object(bridge.requests,"post"):
+            calls = []
+            token = bridge._meter.set(calls)
+            try:
+                bridge._akson_post("mock/upload")
+                bridge._akson_post("mock/extract")
+            finally:
+                bridge._meter.reset(token)
+            self.assertEqual(bridge._usage(calls),dict(calls=2,estimated_thb=None))
+            with patch.dict("os.environ",dict(LEKZA_OCR_UPLOAD_THB="0.13",LEKZA_OCR_EXTRACT_THB="0.02")):
+                result = dict(ocr_meter=bridge._usage(calls))
+                clean = self.module._sanitized_ocr_result(result,"synthetic",None)
+                self.assertEqual(clean["ocr_meter"],dict(calls=2,estimated_thb="0.15"))
+
     def test_new_message_with_identical_bytes_calls_ocr_once(self):
         first = self.ledger.obtain(
             tenant_id="tenant-1", message_identity="message-1",

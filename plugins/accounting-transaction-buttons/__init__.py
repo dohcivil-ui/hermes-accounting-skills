@@ -99,7 +99,8 @@ def _controller_from_environment():
                 os.environ.get("LEKZA_PROMPT_DELIVERY_LEASE_SECONDS", "120")
             ),
         )
-        if runtime_mode == "staging" and Path("/data/lekza-staging/state/company-books.json").exists():
+        if runtime_mode == "staging" and any(Path("/data/lekza-staging/state", f).exists()
+                for f in ("company-books.json", "mini-dashboard-signing.key")):
             pilot = _load_runtime_module("lekza_company_pilot", bridge / "company_pilot.py")
             settings = pilot.config(os.environ)
             if not settings:
@@ -288,14 +289,16 @@ def _menu_summary(action, now):
     lines = [f"Staging · {period.start:%d/%m/%Y} – {period.end:%d/%m/%Y}"]
     if action == "recent":
         dated = [(reporting._transaction_date(r["date"]), i, r)
-                 for i, r in enumerate(rows) if r["status"] == "confirmed"]
+                 for i, r in enumerate(rows) if r["status"].strip() == "confirmed"]
         recent = sorted((item for item in dated if period.start <= item[0] <= period.end),
                         key=lambda item: (item[0], item[2].get("confirmed_at", ""), item[1]),
                         reverse=True)[:5]
         lines.append("รายการล่าสุดเดือนนี้" if recent else "ยังไม่มีรายการที่ยืนยันเดือนนี้")
         for day, _, row in recent:
             kind = "รับ" if row["type"] == "income" else "จ่าย"
-            lines.append(f"{day:%d/%m} · {row['project']}\n{kind} {reporting._amount(row['amount']):,.2f} บาท")
+            ref = hashlib.sha256(row["transaction_id"].strip().encode()).hexdigest()[:8]
+            lines.append(f"{day:%d/%m} · {row['project']}\n{kind} {reporting._amount(row['amount']):,.2f} บาท"
+                         f" · {row.get('category') or '—'} · LK-{ref}")
     elif action in ("income", "expense"):
         label = "รายรับ" if action == "income" else "รายจ่าย"
         lines.append(f"{label}รวม {getattr(report, action):,.2f} บาท")
@@ -305,13 +308,13 @@ def _menu_summary(action, now):
                 lines.append(f"{project.project_name}\n{amount:,.2f} บาท")
     elif action == "projects":
         def outcome(item):
-            label = "กำไร" if item.net > 0 else "ขาดทุน" if item.net < 0 else "เท่าทุน"
+            label = "เงินสดสุทธิ"
             margin = f" ({100 * item.net / item.income:,.2f}%)" if item.income else ""
-            return f"{label} {abs(item.net):,.2f} บาท{margin}"
+            return f"{label} {item.net:+,.2f} บาท{margin}"
         lines.append("รับหักจ่ายสุทธิเดือนนี้ · " + outcome(report))
         for project in report.projects:
             lines.append(f"{project.project_name}\nรับ {project.income:,.2f} · จ่าย {project.expense:,.2f} · " + outcome(project))
-        lines.append("ดูค่างานและกำไรตลอดโครงการใน Dashboard → เลือกชื่อโครงการ")
+        lines.append("ดูค่างานและผลตามสัญญาใน Dashboard → เลือกชื่อโครงการ")
     else:
         raise ValueError("Unknown shortcut")
     return reporting.chunk_telegram_text("\n\n".join(lines), limit=1900)

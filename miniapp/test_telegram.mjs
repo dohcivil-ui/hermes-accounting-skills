@@ -58,13 +58,14 @@ test('six shortcuts use the authenticated snapshot without posting to chat',asyn
  assert.match(main.innerHTML,/สรุปตามหมวด/)
  assert.doesNotMatch(main.innerHTML,/<example>/)
  ctx.jobDetail('a')
- assert.match(dialog.innerHTML,/กำไร ฿2 · 100.00%/)
+ assert.match(dialog.innerHTML,/ผลตามสัญญา .*>\+฿2 · 100.00%/)
+ assert.match(dialog.innerHTML,/ต้นทุนยังไม่ครบ/)
  assert.match(dialog.innerHTML,/เหลือรับ <b>฿1/)
  assert.match(dialog.innerHTML,/doJob:close:a/)
  assert.doesNotMatch(dialog.innerHTML,/doJob:delete/)
  dialog.close()
  ctx.jobDetail('b')
- assert.match(dialog.innerHTML,/ขาดทุน ฿0.25 · -33.33%/)
+ assert.match(dialog.innerHTML,/ผลตามสัญญา .*>฿-0.25 · -33.33%/)
  assert.match(dialog.innerHTML,/doJob:archive:b/)
  assert.doesNotMatch(dialog.innerHTML,/doJob:value/)
  dialog.close()
@@ -79,6 +80,30 @@ test('six shortcuts use the authenticated snapshot without posting to chat',asyn
  assert.match(dialog.innerHTML,/กลับไปส่งสลิปในแชท/)
  assert.equal(closed,0)
  assert.equal(requests,1)
+})
+
+test('corrected slip, masked history and close totals in Telegram view',async()=>{
+ const main={},dialog={showModal(){},close(){}}
+ const nodes={main,aside:{},nav:{},dialog,'meta[name="lekza-api"]':{}}
+ const document={body:{classList:{add(){},remove(){}}},addEventListener(){},querySelector:s=>nodes[s]}
+ const window={addEventListener(){},scrollTo(){},Telegram:{WebApp:{initData:'synthetic',ready(){}}}}
+ const rows=['expense','income'].map((type,i)=>({id:String(i),ref:'LK-0000000'+i,project:'b',type,
+   date:'2026-12-16',category:i?'installment':'materials',confirmed:true,amount:i?6000000:7000000,
+   history:i?[]:[{actor:'เจ้าของบัญชี',time:'2026-12-16T21:05:00+07:00',
+     changes:[['company','Alpha','Beta'],['project','Site A','Site B'],['category','labor','materials']]}]}))
+ const snapshot={stamp:1,names:{a:'Site A',b:'Site B'},companies:{x:'Alpha',y:'Beta'},parent:{a:'x',b:'y'},
+   jobs:{a:{state:'active'},b:{value:10000000,state:'closed'}},rows}
+ const ctx={window,document,location:{search:''},URLSearchParams,
+   fetch:async()=>({ok:true,status:200,json:async()=>snapshot})}
+ runInNewContext(['ledger','app'].map(n=>readFileSync(new URL('./web/'+n+'.js',import.meta.url),'utf8')).join('\n'),ctx)
+ await new Promise(resolve=>setImmediate(resolve))
+ ctx.jobDetail('b')
+ for(const text of ['2 รายการ','+฿30,000','฿-10,000','฿40,000','฿60,000','฿70,000'])
+   assert.ok(dialog.innerHTML.includes(text),text)
+ ctx.review(rows[0])
+ assert.match(main.innerHTML,/Alpha → Beta/)
+ assert.match(main.innerHTML,/เจ้าของบัญชี/)
+ assert.match(main.innerHTML,/fieldset disabled/)
 })
 function proof(id=22){
  const user=JSON.stringify({id})

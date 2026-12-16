@@ -52,7 +52,9 @@ def calculate(job, rows):
     total = {"income": 0, "expense": 0}
     count = 0
     for t in rows:
-        if t["project_id"] != job["id"] or t["status"] != "confirmed":
+        status = t["status"].strip()
+        require(status in ("confirmed", "deleted"))
+        if t["project_id"] != job["id"] or status != "confirmed":
             continue
         require(t["type"] in total)
         total[t["type"]] += cents(t["amount"])
@@ -117,13 +119,12 @@ def details(book, job, rows):
             f'ตลอดโครงการ · ยืนยันแล้ว {t["count"]} รายการ',
             "มูลค่างานตามสัญญา  " + money(job["value"]),
             "รับเงินจริง  " + money(t["income"]), "รายจ่ายที่บันทึก  " + money(t["expense"]),
-            "รับหักจ่าย  " + money(t["net"]) + "  (" + cash_margin + ")",
+            "เงินสดสุทธิ  " + money(t["net"]) + "  (" + cash_margin + ")",
             ("รับเกินสัญญา  " if (t["remaining"] or 0) < 0 else "เหลือรับตามสัญญา  ")
             + money(None if t["remaining"] is None else abs(t["remaining"])),
-            ("ขาดทุน" if (amount or 0) < 0 else "กำไร" if amount else "ผลต่าง")
-            + " ตามมูลค่างานหักรายจ่าย  " + money(None if amount is None else abs(amount)),
-            "อัตรากำไรตามสัญญา  " + margin,
-            "คำนวณจากรายจ่ายที่บันทึกแล้วเท่านั้น"] + (
+            "ผลตามสัญญา  " + ("+" if amount and amount > 0 else "") + money(amount),
+            "ผลต่างเทียบค่างาน  " + margin,
+            "หักเฉพาะต้นทุนที่ลงแล้ว ผลอาจเปลี่ยนหากต้นทุนยังไม่ครบ"] + (
                 ["ปิดงานเมื่อ  " + job["closed"][:10]] if job["closed"] else [])
 
 
@@ -200,7 +201,9 @@ class Jobs:
         require(self.pilot.project_id(co, self.pilot.GENERAL) in result)
         return result
 
-    def read(self, co):
+    def read(self, co, *, recovery=False):
+        if not recovery:
+            generation = self.pilot.audit_generation(self.path)
         sheet = self.sheet(co)
         jobs = self.catalog(co)
         response = sheet._request("get", f"{sheet.API}/{sheet.spreadsheet_id}",
@@ -226,14 +229,17 @@ class Jobs:
         raw = self.get(sheet, "Transactions", "A:R")
         require(raw and tuple(raw[0]) == self.google.TRANSACTIONS_SCHEMA)
         rows, seen = [], set()
-        for r in raw[1:]:
+        for index, r in enumerate(raw[1:], 1):
             if not r:
                 continue
-            t = dict(zip(raw[0], r))
+            t = dict(zip(raw[0], ("" if v is None else v for v in r)), index=index)
+            t["transaction_id"], t["status"] = self.pilot.transaction_key(t)
             require(t["transaction_id"] not in seen and t["project_id"] in jobs and
                     t["project"] == jobs[t["project_id"]]["name"] and t.get("status"))
             seen.add(t["transaction_id"])
             rows.append(t)
+        if not recovery:
+            require(generation == self.pilot.audit_generation(self.path))
         return jobs, rows, ids
 
     def flags(self, pid):
@@ -242,7 +248,7 @@ class Jobs:
                 "SELECT current_state FROM transaction_state WHERE project_id=?", (pid,))]
         return bool(states), any(s not in ("cancelled", "confirmed") for s in states)
 
-    def write(self, co, jobs, rows, ids, action=None, old=None, new=None, ticket=None):
+    def write(self, co, jobs, rows, ids, action=None, old=None, new=None, ticket=None, *, correction=None):
         sheet = self.sheet(co)
         batch = []
         def cells(values):
@@ -258,6 +264,16 @@ class Jobs:
                 batch.append({"addSheet": {"properties": {"title": title, "sheetId": sid,
                               "gridProperties": {"frozenRowCount": 1}}}})
                 update(title, 0, 0, schema)
+        if correction:
+            record, event = correction
+            values = [record.get(k, "") for k in self.google.TRANSACTIONS_SCHEMA]
+            if record.get("index"):
+                update("Transactions", record["index"], 0, values)
+            else:
+                batch.append({"appendCells": {"sheetId": ids["Transactions"],
+                    "fields": "userEnteredValue", "rows": [cells(values)]}})
+            batch.append({"appendCells": {"sheetId": ids["Project_Audit"],
+                "fields": "userEnteredValue", "rows": [cells(event)]}})
         if action:
             stamp = datetime.now(BANGKOK).isoformat()
             if action == "create":
@@ -314,16 +330,19 @@ class Jobs:
             return ACTIONS[action] + "เรียบร้อย\n" + "\n".join(
                 details(self.settings["books"][co]["name"], new or old, rows))
         description = details(self.settings["books"][co]["name"], new or old, rows)
+        return self.preview(actor, [co,pid,action,arg], digest, ACTIONS[action], description)
+
+    def preview(self, actor, command, digest, label, description):
         token = secrets.token_hex(12)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS job_previews(
                 token TEXT PRIMARY KEY, owner TEXT, created REAL, digest TEXT, command TEXT, used INTEGER)""")
             db.execute("DELETE FROM job_previews WHERE created<?", (time.time()-86400,))
             db.execute("INSERT INTO job_previews VALUES (?,?,?,?,?,0)",
-                       (token, actor, time.time(), digest, json.dumps([co,pid,action,arg])))
-        return {"text": "ตรวจสอบก่อน" + ACTIONS[action] + "\n" + "\n".join(description) +
+                       (token, actor, time.time(), digest, json.dumps(command)))
+        return {"text": "ตรวจสอบก่อน" + label + "\n" + "\n".join(description) +
                 "\nยังไม่มีการเปลี่ยนแปลง · ยืนยันได้ภายใน 5 นาที",
-                "buttons": [dict(label="ยืนยัน"+ACTIONS[action], callback_data="job:yes:"+token),
+                "buttons": [dict(label="ยืนยัน"+label, callback_data="job:yes:"+token),
                             dict(label="ยกเลิก", callback_data="job:no:"+token)]}
 
     def confirm(self, payload, actor):
@@ -342,15 +361,173 @@ class Jobs:
                                    (token,)).rowcount == 1)
             if decision == "no":
                 return "ยกเลิกแล้ว ไม่มีการเปลี่ยนแปลง"
-            message = self.propose(*json.loads(row["command"]), actor, ticket=row)
+            command = json.loads(row["command"])
+            if command[0] == "correct":
+                try:
+                    message = self.correct(actor, *command[1:], ticket=row)
+                except Exception:
+                    with closing(sqlite3.connect(self.path)) as db:
+                        if (db.execute("SELECT 1 FROM sqlite_master WHERE name='slip_changes'").fetchone()
+                                and db.execute("SELECT 1 FROM slip_changes WHERE done=0").fetchone()):
+                            raise Reject("แก้ไขค้างอยู่ ใช้ /job resume เพื่อตรวจและทำต่อ ห้ามส่งสลิปซ้ำ") from None
+                    raise
+            else:
+                message = self.propose(*command, actor, ticket=row)
             try:
                 self.publish()
             except Exception:
                 return message + "\nDashboard ยังไม่อัปเดต กรุณาตรวจสอบการซิงก์"
             return message + "\nเปิด Dashboard แล้วกดอัปเดตยอด"
 
+    def correct(self, actor, ref, pid, category, ticket=None):
+        require(actor == self.settings["owner"] and re.fullmatch("LK-[0-9a-f]{8}", ref))
+        books = self.settings["books"]
+        dest = pid.rsplit("-", 1)[0]
+        require(dest in books)
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            matches = [r for r in db.execute("""SELECT * FROM transaction_state WHERE
+                current_state='confirmed' AND platform='telegram' AND chat_id=? AND telegram_user_id=?
+                AND tenant_id=?""", (actor, actor, os.environ.get("LEKZA_TENANT_ID") or actor))
+                if hashlib.sha256(r["transaction_id"].encode()).hexdigest()[:8] == ref[3:]]
+        require(len(matches) == 1, "ไม่พบรหัสที่ตรงเพียงรายการเดียว")
+        record = matches[0]
+        tid, source = record["transaction_id"], record["company_id"]
+        require(source in books and not self.pilot.transfer(books, json.loads(record["ocr_fields_json"])))
+        data = {code: self.read(code) for code in books}
+        found = [(co, t) for co, (_, rows, _) in data.items() for t in rows
+                 if t["transaction_id"] == tid and t["status"] == "confirmed"]
+        require(len(found) == 1 and found[0][0] == source)
+        row = found[0][1]
+        require(str(row["submitted_by"]) == actor and row["drive_file_id"] == record["drive_file_id"]
+                and row["reference_no"] == record["reference_no"] and row["type"] == record["transaction_type"]
+                and row["project_id"] == record["project_id"] and row["category"] == record["category"]
+                and row["project"] == record["project"])
+        fields = json.loads(record["ocr_fields_json"])
+        require(cents(row["amount"]) == cents(fields["amount"]) and row["date"] == fields["date"])
+        previous, target = data[source][0][row["project_id"]], data[dest][0].get(pid)
+        require(target and previous["state"] == target["state"] == "active",
+                "ต้องเปิดทั้งสองโครงการก่อนแก้รายการ")
+        allowed = self.pilot.EXPENSE if row["type"] == "expense" else self.pilot.INCOME
+        if category in {"อื่นๆ", "อื่น ๆ"}:
+            category = "other"
+        for key, words in allowed.items():
+            if category in words:
+                category = key
+        require(category in allowed or category in {"other", row["category"]}, "หมวดไม่ตรงประเภทรายการ")
+        def location(co, project, cat):
+            return dict(company_id=co, company=books[co]["name"], project_id=project["id"],
+                        project=project["name"], category=cat)
+        old, new = location(source, previous, row["category"]), location(dest, target, category)
+        require(old != new, "ข้อมูลเหมือนเดิม")
+        bindings = fingerprint(books)
+        digest = fingerprint([row, previous, target, new, record["version"], bindings])
+        display = lambda x: " · ".join(x[k] for k in ("company", "project", "category"))
+        if ticket is None:
+            return self.preview(actor, ["correct", ref, pid, category], digest, "แก้รายการ",
+                [ref + " · " + row["date"] + " · " + money(cents(row["amount"])),
+                 "เดิม  " + display(old), "ใหม่  " + display(new), "คงยอด วันที่ และประเภทรายการเดิม"])
+        require(ticket["digest"] == digest)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS slip_changes(
+                token TEXT PRIMARY KEY, tid TEXT, actor TEXT, stamp TEXT, before_json TEXT,
+                after_json TEXT, original_hash TEXT, version INTEGER, bindings TEXT, done INTEGER)""")
+            require(not db.execute("SELECT 1 FROM slip_changes WHERE done=0").fetchone())
+            db.execute("INSERT INTO slip_changes VALUES(?,?,?,?,?,?,?,?,?,0)",
+                       (ticket["token"], tid, actor, datetime.now(BANGKOK).isoformat(),
+                        json.dumps(old, ensure_ascii=False), json.dumps(new, ensure_ascii=False),
+                        fingerprint(dict(row, status="confirmed")), record["version"], bindings))
+        return self.finish_change(actor)
+
+    def finish_change(self, actor):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.row_factory = sqlite3.Row
+            require(db.execute("SELECT 1 FROM sqlite_master WHERE name='slip_changes'").fetchone())
+            change = db.execute("SELECT * FROM slip_changes WHERE done=0 AND actor=?", (actor,)).fetchone()
+            require(change and actor == self.settings["owner"], "ไม่มีรายการแก้ไขค้าง")
+            tid = change["tid"]
+            require(db.execute("""SELECT 1 FROM transaction_state WHERE transaction_id=? AND version=?
+                AND current_state='confirmed' AND telegram_user_id=? AND chat_id=? AND tenant_id=?""",
+                (tid, change["version"], actor, actor, os.environ.get("LEKZA_TENANT_ID") or actor)).fetchone())
+        books = self.settings["books"]
+        require(change["bindings"] == fingerprint(books))
+        old, new = (json.loads(change[k]) for k in ("before_json", "after_json"))
+        src, dst = old["company_id"], new["company_id"]
+        def write_side(co, location, remove):
+            jobs, rows, ids = self.read(co, recovery=True)
+            pid = location["project_id"]
+            require(jobs[pid]["state"] == "active" and jobs[pid]["name"] == location["project"])
+            current = next((t for t in rows if t["transaction_id"] == tid), None)
+            event = [change["token"], pid, ("move_out:" if remove else "correct:") + tid, actor, change["stamp"],
+                     change["before_json"], change["after_json"]]
+            audit = self.get(self.sheet(co), "Project_Audit", "A:G") if "Project_Audit" in ids else []
+            prior = [e for e in audit if e and e[0] == change["token"]]
+            if co == src:
+                require(current)
+                original = dict(current, status="confirmed", project=old["project"],
+                                project_id=old["project_id"], category=old["category"])
+                require(fingerprint(original) == change["original_hash"])
+                if not prior:
+                    require(current == original)
+            else:
+                original = source_row
+                require(not current or prior or current["status"] == "deleted")
+                if current:
+                    require(all(current[k] == original[k] for k in self.google.TRANSACTIONS_SCHEMA
+                                if k not in {"project", "project_id", "category", "status"}))
+            updated = dict(original, project_id=pid, project=location["project"],
+                           category=location["category"], status="deleted" if remove else "confirmed",
+                           index=current["index"] if current else None)
+            if prior:
+                require(prior == [event] and current == updated)
+            else:
+                revised = [t for t in rows if t["transaction_id"] != tid] + [updated]
+                self.write(co, jobs, revised, ids, correction=(updated, event))
+            return updated
+        # Remove from totals first. Each book writes row, audit and summary in one batch.
+        source_row = write_side(src, old if src != dst else new, src != dst)
+        if src != dst:
+            def drive(co):
+                return self.google.GoogleDriveAdapter(books[co]["folder"], self.provider)
+            drive(src).relocate(tid, source_row["drive_file_id"], drive(dst))
+            write_side(dst, new, False)
+        active = []
+        for co in books:
+            values = self.get(self.sheet(co), "Transactions", "A:R")
+            require(values and tuple(values[0]) == self.google.TRANSACTIONS_SCHEMA)
+            for index, cells in enumerate(values[1:], 1):
+                if not cells:
+                    continue
+                row = dict(zip(values[0],cells), index=index)
+                if self.pilot.transaction_key(row) == (tid, "confirmed"):
+                    active.append((co, row))
+        require(len(active) == 1 and active[0][0] == dst)
+        saved = active[0][1]
+        require(all(saved[k] == new[k] for k in ("project_id", "project", "category")))
+        require(all(saved[k] == source_row[k] for k in self.google.TRANSACTIONS_SCHEMA
+                    if k not in {"project","project_id","category","status"}))
+        number = saved["index"] + 1
+        with closing(sqlite3.connect(self.path)) as db, db:
+            require(db.execute("""UPDATE transaction_state SET company_id=?, project_id=?, project=?,
+                category=?, version=version+1, updated_at=?, sheets_row_identity=?, new_project=0
+                WHERE transaction_id=? AND version=? AND current_state='confirmed'""",
+                (dst, new["project_id"], new["project"], new["category"], change["stamp"],
+                 f"Transactions!A{number}:R{number}", tid, change["version"])).rowcount == 1)
+            require(db.execute("UPDATE slip_changes SET done=1 WHERE token=? AND done=0",
+                               (change["token"],)).rowcount == 1)
+        return "แก้รายการแล้ว · " + new["company"] + " · " + new["project"] + " · " + new["category"]
+
     def command(self, text, actor):
         require(actor == self.settings["owner"])
+        if text.startswith("/job correct "):
+            parts = text.split(maxsplit=4)
+            require(len(parts) == 5, "ใช้ /job correct LK-xxxxxxxx รหัสโครงการ หมวด")
+            return self.correct(actor, *parts[2:])
+        if text == "/job resume":
+            with self.pilot.serialize_writes(self.path):
+                result = self.finish_change(actor)
+                self.publish()
+                return {"text": result}
         if text in ("/job", "/job list"):
             lines = ["เลือกโครงการใน Dashboard เพื่อกรอกค่างานและปิดงาน"]
             for co, book in self.settings["books"].items():
@@ -359,6 +536,7 @@ class Jobs:
                     lines.append(item["name"] + " · " + STATES[item["state"]] + "\n" + item["id"])
             lines.append("/job create PILOT-01 ชื่อโครงการ\n/job value รหัสโครงการ ค่างาน\n"
                          "/job customer รหัสโครงการ ชื่อลูกค้า\n/job pdf รหัสโครงการ")
+            lines.append("/job correct LK-xxxxxxxx รหัสโครงการ หมวด\nดูรหัส LK จากรายละเอียดใน Dashboard")
             return {"text": "\n".join(lines)[:4000]}
         # Value links carry integer satang. Revalidate the amount before a preview.
         match = re.fullmatch(r"/start job_(close|reopen|archive|restore|delete|pdf|value)_(PILOT-0[12]-[0-9a-f]{16})(?:_(\d{1,12}))?", text)

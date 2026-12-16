@@ -107,6 +107,17 @@ class PilotTests(unittest.TestCase):
         self.assertTrue(self.choose(tx,'รายรับ')['ok'])
         self.assertEqual('waiting_review',self.choose(tx,'รับงวดงาน')['prompt']['current_state'])
 
+    def test_transfer_only_allows_cancel_and_no_shared_retry(self):
+        tx = self.begin(payer='Alpha',payee='Beta')
+        prompt = self.ctrl.render(tx, **self.actor)
+        self.assertIn('รอตรวจ', prompt['text'])
+        self.assertEqual(len(prompt['buttons']), 1)
+        drive, sheets = Mock(), Mock()
+        with self.assertRaises(google.IncompatibleSchemaError):
+            google.ProductionSavePipeline(self.flow, drive, sheets).save(tx, **self.actor)
+        self.assertFalse(drive.mock_calls or sheets.mock_calls)
+        self.assertTrue(self.choose(tx,'ยกเลิก')['ok'])
+
     def test_missing_field_and_conflicting_direction(self):
         tx = self.begin('Alpha | โครงการ A | ค่าวัสดุ', amount=None)
         self.assertNotIn('คอนเฟิร์ม', self.ctrl.render(tx, **self.actor)['text'])
