@@ -12,8 +12,10 @@ not establish completion of all the numbered phases below.
   weekly and month-end output, replay suppression and duplicate ID rejection.
 - Verified the owner-only Telegram dashboard and both pilot filters against
   a signed staging snapshot. Audited corrections, the transfer hold and
-  the daily cutoff have local regression coverage. Repeat the correction
-  on isolated live test resources and check the actual chat and phone view.
+  the daily cutoff have local regression coverage. Isolated Google correction,
+  close, Telegram test delivery, PDF and browser snapshot checks passed.
+  Verify the deployed correction handler and signed Mini App on a phone
+  against isolated data before approving cutover.
 - Verified separate staging books and folders, same-named projects, caption
   routing, confirmation, cross-company duplicate suppression, similarity
   warnings and dashboard refresh. Both company filters agree with chat totals.

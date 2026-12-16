@@ -9,14 +9,30 @@ verified. Neither pilot book's Projects or Transactions range changed.
 The active schedules and simulated calendar gates were checked. Actual
 scheduled delivery is a separate check. Manual PDFs do not prove it.
 
-The subsequent PR changes are local test results only. Three consecutive
+The initial PR checks used test doubles for Google. Three consecutive
 runs each passed 344 repository tests with one live write skipped, four
 Mini App export tests and eight Node tests. All Worker builds matched.
 The correction test used real SQLite, simulated Sheets and Drive, Telegram
 rendering, signed-view input fixtures and extraction from a locally generated
-Thai PDF. No live slip was changed and these edits have not been deployed.
-Check Google folder access with the separate personal client before any
-credential cutover. Keep Staging and Production credentials separate.
+Thai PDF. The changes are still under review.
+
+An isolated follow-up used a separate Personal client, two new Google
+Sheets books and two Drive folders. A local controller with synthetic OCR
+confirmed an expense in Alpha, then moved it to Beta and changed the
+project and category. Both audits matched. Repeated confirmation was
+rejected. Drive retained the original file ID. Readback showed zero active
+rows in Alpha and two in Beta. Closing Beta with a 100,000 contract, 60,000
+received and 70,000 spent yielded -10,000 cash, 40,000 outstanding and
++30,000 against recorded costs. This is not a final profit estimate.
+
+The Staging bot delivered the generated caption and PDF once to its
+private owner chat via a QA sender. Telegram Web showed the same totals
+and the downloaded PDF matched byte for byte. Chrome rendered the Mini
+App from an isolated readback snapshot. This did not exercise the deployed
+correction handler, hosted sync or native phone. No pilot slot was replaced.
+The new client's Drive folder list contained only the two QA folders.
+Keep the current Staging authorization until existing file access and
+reconciliation have been verified with the replacement client.
 
 ## Staging verification on 2026-12-16
 

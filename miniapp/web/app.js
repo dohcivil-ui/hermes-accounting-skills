@@ -266,8 +266,17 @@ function slip(r){
     ผู้จ่าย <b>${esc(r.payer)}</b>ผู้รับ <b>${esc(r.payee)}</b><hr>
     <strong>฿${fmt(r.amount)}</strong><small>${esc(r.ref)}</small></div>`
 }
+const categoryLabels={materials:'ค่าวัสดุ',labor:'ค่าแรง',transport:'ค่าขนส่ง',contractor:'ผู้รับเหมา',other:'อื่น ๆ',installment:'รับงวดงาน',advance_refund:'ทดรอง/คืนเงิน'}
+const categoryLabel=v=>Object.hasOwn(categoryLabels,v)?categoryLabels[v]:v
 function history(r){
-  const display=(k,v)=>v===null?'—':k==='confirmed'?status(v):k==='amount'?fmt(v):k==='type'?labels[v]:v||'—'
+  const display=(k,v)=>{
+    if(v===null)return '—'
+    if(k==='category'&&live)return categoryLabel(v)||'—'
+    if(k==='confirmed')return status(v)
+    if(k==='amount')return fmt(v)
+    if(k==='type')return labels[v]
+    return v||'—'
+  }
   return (r.history||[]).map(h=>`<section class="log"><b>${esc(h.actor)}</b> · ${new Date(h.time).toLocaleString('th-TH',{timeZone:'Asia/Bangkok'})}
     ${h.changes.map(([k,a,b])=>`<div>${labels[k]} · ${esc(display(k,a))} → ${esc(display(k,b))}</div>`).join('')}</section>`).join('')
 }
@@ -420,9 +429,8 @@ async function connect(){
     if(project&&!owners[project])project=''
     for(const k of Object.keys(names))delete names[k]
     Object.assign(names,snapshot.names)
-    const category={materials:'ค่าวัสดุ',labor:'ค่าแรง',transport:'ค่าขนส่ง',contractor:'ผู้รับเหมา',other:'อื่น ๆ',installment:'รับงวดงาน',advance_refund:'ทดรอง/คืนเงิน'}
     asof=new Date(snapshot.stamp*1000).toLocaleString('th-TH',{timeZone:'Asia/Bangkok',dateStyle:'short',timeStyle:'short'})
-    source=snapshot.rows.map(r=>({...r,category:Object.hasOwn(category,r.category)?category[r.category]:r.category}))
+    source=snapshot.rows.map(r=>({...r,category:categoryLabel(r.category)}))
     Ledger.totals(source)
     document.body.classList.remove('entryMode')
     if(mode==='telegram'){rows=source;go(page,filter)}

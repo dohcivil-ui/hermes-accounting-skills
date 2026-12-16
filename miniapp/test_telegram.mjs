@@ -102,6 +102,8 @@ test('corrected slip, masked history and close totals in Telegram view',async()=
    assert.ok(dialog.innerHTML.includes(text),text)
  ctx.review(rows[0])
  assert.match(main.innerHTML,/Alpha → Beta/)
+ assert.match(main.innerHTML,/Site A → Site B/)
+ assert.match(main.innerHTML,/ค่าแรง → ค่าวัสดุ/)
  assert.match(main.innerHTML,/เจ้าของบัญชี/)
  assert.match(main.innerHTML,/fieldset disabled/)
 })
