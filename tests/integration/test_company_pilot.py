@@ -1,9 +1,12 @@
 import importlib.util
+import hashlib
+import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from contextlib import nullcontext
 
 ROOT = Path(__file__).resolve().parents[2] / 'plugins/accounting-slip-bridge'
 
@@ -22,6 +25,35 @@ BOOKS = {'PILOT-01': dict(name='Alpha', sheet='sheet-a', folder='folder-a'),
 
 
 class PilotTests(unittest.TestCase):
+    def test_live_one_book_owner_and_cross_company_hold(self):
+        root = self.file.parent
+        state = root / "state"
+        state.mkdir()
+        data = dict(scope="live-v1", owner="22", bot="11", books={"TSK": BOOKS["PILOT-01"]},
+                    watch_names=["Beta"], owner_check=hashlib.sha256(b"lekza-live-v1/11/22").hexdigest())
+        path = state / "company-books.json"
+        path.write_text(json.dumps(data))
+        env = dict(LEKZA_RUNTIME_ENV="production", LEKZA_LIVE_COMPANY="TSK",
+                   LEKZA_REPORT_TELEGRAM_CHAT_ID="22", LEKZA_REPORT_TELEGRAM_USER_IDS="22",
+                   TELEGRAM_ALLOWED_USERS="22", TELEGRAM_BOT_TOKEN="11:mock", LEKZA_TENANT_ID="TSK",
+                   LEKZA_REPORT_TELEGRAM_BOT_TOKEN="11:mock", LEKZA_ACCOUNTING_SPREADSHEET_ID="sheet-a",
+                   LEKZA_SLIP_FOLDER_ID="folder-a", LEKZA_TRANSACTION_STATE_DB=str(state/"transactions.db"),
+                   LEKZA_REPORT_LEDGER_DB=str(state/"deliveries.db"))
+        with patch.object(routes,"LIVE_ROOT",root):
+            self.assertEqual(routes.config(env),data)
+            for key in ("LEKZA_REPORT_TELEGRAM_CHAT_ID","TELEGRAM_ALLOWED_USERS",
+                        "LEKZA_SLIP_FOLDER_ID","LEKZA_ACCOUNTING_SPREADSHEET_ID",
+                        "LEKZA_LIVE_COMPANY","LEKZA_TRANSACTION_STATE_DB","TELEGRAM_BOT_TOKEN"):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    routes.config({**env,key:"other"})
+            for payer,payee in (("Alpha","Beta"),("Beta","Alpha"),("shop","Beta")):
+                self.assertTrue(routes.on_hold(data,dict(payer=payer,payee=payee)))
+            self.assertFalse(routes.on_hold(data,dict(payer="Alpha",payee="shop")))
+            data["books"]["PILOT-02"] = BOOKS["PILOT-02"]
+            path.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                routes.config(env)
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -70,6 +102,19 @@ class PilotTests(unittest.TestCase):
         self.file.write_bytes(b'\xff\xd8\xff\xe0other')
         with self.assertRaises(flow.DuplicateReferenceError):
             self.begin('Beta | โครงการ อื่น | ค่าแรง', ref='slip-0')
+
+    def test_confirm_during_correction_keeps_review_or_retry(self):
+        tx = self.begin('Alpha | โครงการ ถนน A | ค่าวัสดุ')
+        with patch.object(routes, "audit_generation", side_effect=ValueError):
+            self.assertIn("/job resume", self.choose(tx, "คอนเฟิร์ม")["message"])
+            self.assertEqual(self.flow.get_transaction(tx, **self.actor)["current_state"], "waiting_review")
+        with patch.object(routes, "audit_generation", side_effect=[0, ValueError()]), \
+                patch.object(routes, "serialize_writes", return_value=nullcontext()):
+            self.assertFalse(self.choose(tx, "คอนเฟิร์ม")["ok"])
+        prompt = self.ctrl.render(tx, **self.actor)
+        self.assertTrue(any("ลองใหม่" in b["label"] for b in prompt["buttons"]))
+        with patch.object(routes, "audit_generation", side_effect=ValueError):
+            self.assertIn("/job resume", self.choose(tx, "ลองใหม่")["message"])
 
     def test_date_choices_are_explicit_and_versioned(self):
         tx = self.begin('Alpha | โครงการ ถนน A | ค่าวัสดุ', date=None)

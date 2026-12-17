@@ -1,5 +1,35 @@
 # Architecture
 
+## Single-company release candidate
+
+The live path is opt-in. It has not been installed by merging or building
+the candidate. Legacy Production without live bindings retains the existing
+controller. A live state directory or LEKZA_LIVE_COMPANY requests company
+routing. Invalid owner, bot, ledger or book bindings stop the operation.
+Keep the live bot private to its one Telegram owner at the gateway too.
+
+Use a separate deployment, database, signing key and viewer for the TSK
+book. Never copy the pilot state or its credentials into Production.
+The live state directory is /data/lekza-live/state. Its company-books.json
+has scope live-v1, bot, owner, owner_check, watch_names and a books mapping
+with only TSK. The watched names identify the other company's bank aliases
+for manual review and do not authorize opening its book. Set the live
+company and tenant to TSK. Both bot tokens must identify the same bot.
+Use transactions.db and deliveries.db under that directory. Verify the
+intended book, Drive parent, bot identity and ownership against the
+deployment inventory separately before activation.
+
+The publisher reads dashboard-origin.txt beside mini-dashboard-signing.key.
+Install the exact HTTPS origin without a trailing slash before updating
+Staging. The live publisher checks LEKZA_LIVE_DASHBOARD_SHA256 and rejects
+the pilot origin. Build a separate viewer with LEKZA_LIVE_BOT_USERNAME
+and node miniapp/build.mjs <new-output-directory> --live. Bind LIVE_DB
+with the viewer schema, LIVE_BOT_ID, LIVE_VERIFY_KEY and LIVE_OWNER_CHECK.
+The owner digest uses SHA-256 over lekza-live-v1/<bot-id>/<owner-id>.
+Check that external users, the pilot signer and QA requests are rejected.
+Back up the original deployment and verify the rollback tag before cutover.
+Do not restore an older ledger over newly confirmed records.
+
 ## Owner-only Staging adjustments
 
 The chat controller previews changes for five minutes. Only the owner can
@@ -21,6 +51,10 @@ If the publisher cannot reach the viewer, the chat warning and displayed
 snapshot time are the remaining indicators. The QA table is independent.
 
 Daily scheduled text uses the Bangkok cutoff and a persisted chunk list.
+The frozen message and a set of eligible transaction ID hashes are stored
+atomically. A row first visible after a completed snapshot appears in the
+next daily note even if the write started before cutoff. Older messages
+without an ID set use the time-based fallback until the first new snapshot.
 The last fully delivered frozen daily message for that destination defines
 the previous cutoff. Without such a message the fallback is yesterday at
 21:00. Confirmed items from missed dates and subsequent late confirmations

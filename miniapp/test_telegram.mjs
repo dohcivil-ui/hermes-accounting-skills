@@ -4,11 +4,41 @@ import {generateKeyPairSync,createHash,sign} from 'node:crypto'
 import {readFileSync} from 'node:fs'
 import {runInNewContext} from 'node:vm'
 import {DatabaseSync} from 'node:sqlite'
+import {mkdtempSync,rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {fileURLToPath,pathToFileURL} from 'node:url'
+import {execFileSync} from 'node:child_process'
 import worker,{owner} from './telegram.mjs'
 const {privateKey,publicKey}=generateKeyPairSync('ed25519')
 const key=publicKey.export({type:'spki',format:'der'}).subarray(-32).toString('hex')
 const check=createHash('sha256').update('lekza-tg-pilot-261216/11/22').digest('hex')
 const env={PILOT_BOT_ID:'11',PILOT_OWNER_CHECK:check,PILOT_VERIFY_KEY:key}
+test('isolated live build refuses pilot keys, QA and mixed-company data', async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'lekza-test-'))
+ t.after(()=>rmSync(dir,{recursive:true,force:true}))
+ execFileSync(process.execPath,[fileURLToPath(new URL('build.mjs',import.meta.url)),dir,'--live'],
+   {env:{...process.env,LEKZA_LIVE_BOT_USERNAME:'example_live_bot'}})
+ const {default:built}=await import(pathToFileURL(join(dir,'index.js')))
+ const appText=await (await built.fetch(new Request('https://example.invalid/app.js'),{})).text()
+ assert.match(appText,/t\.me\/example_live_bot/)
+ assert.doesNotMatch(appText,/lekza_hermes_staging_bot/)
+ const runtime={LIVE_BOT_ID:'33',LIVE_OWNER_CHECK:'mock',LIVE_VERIFY_KEY:key,
+   LIVE_DB:{prepare(){return {bind(){return {run(){return {meta:{changes:1}}}}}}}}}
+ const post=async (scope,companies,bindings=runtime,path='/api/snapshot')=>{
+   const payload=JSON.stringify({scope,stamp:Math.floor(Date.now()/1000),rows:[],companies,parent:{}})
+   const body=JSON.stringify({payload,signature:sign(null,Buffer.from(payload),privateKey).toString('base64url')})
+   const response=await built.fetch(new Request('https://example.invalid'+path,{method:'POST',
+     headers:{'Content-Type':'application/json','Content-Length':String(body.length)},body}),bindings)
+   return response.status
+ }
+ assert.equal(await post('live-v1',{TSK:'Alpha'}),200)
+ assert.equal(await post('live-v1',{TSK:'Alpha'},env),403)
+ assert.equal(await post('live-v1',{TSK:'Alpha',other:'Beta'}),403)
+ assert.equal(await post('pilot-v1',{TSK:'Alpha'}),403)
+ assert.equal(await post('qa-v1',{}),403)
+ assert.equal(await post('live-v1',{},runtime,'/api/qa'),403)
+})
 test('direct visits stay outside the ledger and failed launches offer the right action',async()=>{
  const script=readFileSync(new URL('./web/app.js',import.meta.url),'utf8')
  for(const status of [0,403,503]){

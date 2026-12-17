@@ -129,8 +129,9 @@ class CorrectionTests(unittest.TestCase):
         owned = {r[0]:tuple(r[1:]) for r in self.db.execute(
             "SELECT transaction_id, company_id, project_id FROM transaction_state WHERE current_state='confirmed'")}
         view = summarize(projects,rows,owned,reporting)
-        add_changes(view,self.db,"owner")
-        add_jobs(view,reader,self.settings,set(),jobs)
+        history = set()
+        add_changes(view,self.db,"owner",history)
+        add_jobs(view,reader,self.settings,history,jobs)
         return view, projects, rows
 
     def test_wrong_book_correct_reconcile_close(self):
@@ -202,6 +203,21 @@ class CorrectionTests(unittest.TestCase):
             self.service.confirm(old,"owner")
         self.move.assert_not_called()
         self.assertEqual(len(self.view()[0]["rows"]),2)
+        original = routes.project_id(A, "Site A")
+        self.assertFalse(self.view()[0]["jobs"][original]["canDelete"])
+        with self.assertRaises(jobs.Reject):
+            self.service.propose(A, original, "delete", "", "owner")
+
+    def test_extra_column_outside_data_range_rejects_job(self):
+        book = self.books[A]
+        original = book._get
+        for tab in ("Projects", "Transactions", "Project_Summary"):
+            def wider(area):
+                if area == tab + "!1:1":
+                    return [original(area)[0] + ["unexpected"]]
+                return original(area)
+            with patch.object(book, "_get", side_effect=wider), self.assertRaises(jobs.Reject):
+                self.service.read(A)
 
     def test_drive_recovery_checks_tag_and_parent(self):
         self.drive.stop()

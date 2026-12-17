@@ -437,12 +437,12 @@ def render_telegram(report):
     return "\n\n".join(sections)
 
 
-def daily_text(period, projects, rows, previous_day=None):
+def daily_text(period, projects, rows, previous_day=None, previous_ids=None):
     """A late posting is disclosed once, outside the next day's dated totals."""
     cutoff = datetime.combine(period.end, datetime.min.time(), BANGKOK).replace(hour=21)
     since = previous_day or period.start - timedelta(days=1)
     previous_cutoff = datetime.combine(since, cutoff.timetz())
-    current, late, seen = [], [], set()
+    current, late, seen, visible = [], [], set(), set()
     for row in rows:
         if str(row.get("status")).strip() != "confirmed":
             current.append(row)  # validate unknown states in aggregate_report
@@ -464,7 +464,14 @@ def daily_text(period, projects, rows, previous_day=None):
         if confirmed > cutoff:
             continue
         day = _transaction_date(row["date"])
-        if day < period.start and (confirmed > previous_cutoff or day > since):
+        # Sheets may first expose a row after the scheduled read even though
+        # its confirmed_at was assigned before the write request started.
+        fingerprint = hashlib.sha256(tid.encode()).hexdigest() if tid else None
+        if fingerprint and day <= period.end:
+            visible.add(fingerprint)
+        unseen = (fingerprint not in previous_ids if previous_ids is not None and fingerprint
+                  else confirmed > previous_cutoff or day > since)
+        if day < period.start and unseen:
             if row["type"] not in ("income", "expense"):
                 raise MalformedSheetRowError("Unknown transaction type")
             kind = "รับ" if row["type"] == "income" else "จ่าย"
@@ -476,7 +483,7 @@ def daily_text(period, projects, rows, previous_day=None):
         text += f"\nรอบล่าสุดที่ส่งครบ {since:%d/%m/%Y} · ตรวจสอบวันที่ขาดส่งแยกจากยอดวันนี้"
     if late:
         text += "\n\nยืนยันย้อนหลัง · แยกจากยอดวันนี้\n" + "\n".join(late)
-    return report, text
+    return report, text, visible
 
 
 def chunk_telegram_text(value, *, limit=4096):
@@ -625,7 +632,11 @@ class ReportingSheetsReader:
 
     def read(self):
         path = Path("/data/lekza-staging/state/company-books.json")
-        if (os.environ.get("LEKZA_RUNTIME_ENV") != "staging"
+        live = os.environ.get("LEKZA_RUNTIME_ENV") == "production" and (
+            "LEKZA_LIVE_COMPANY" in os.environ or Path("/data/lekza-live").exists())
+        if live and self.spreadsheet_id != os.environ.get("LEKZA_ACCOUNTING_SPREADSHEET_ID"):
+            raise ReportingError("Unexpected live spreadsheet")
+        if not live and (os.environ.get("LEKZA_RUNTIME_ENV") != "staging"
                 or not (path.exists() or path.with_name("mini-dashboard-signing.key").exists())
                 or self.spreadsheet_id != os.environ.get("LEKZA_ACCOUNTING_SPREADSHEET_ID")):
             return self._read_book()
@@ -954,13 +965,28 @@ class DeliveryLedger:
                     return date.fromisoformat(key)
         return None
 
-    def freeze_daily(self, period_key, destination, chunks):
+    def daily_ids(self, previous, destination):
+        if previous is None:
+            return None
+        with self._connection() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_ids'").fetchone():
+                return None
+            row = db.execute("SELECT ids FROM daily_ids WHERE day=? AND destination=?",
+                             (previous.isoformat(), destination)).fetchone()
+            return set(json.loads(row[0])) if row else None
+
+    def freeze_daily(self, period_key, destination, chunks, visible=None):
         """Keep chunk boundaries stable even if corrections arrive between retries."""
         with self._connection() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS daily_text (
                 day TEXT, destination TEXT, chunks TEXT, PRIMARY KEY(day, destination))""")
-            db.execute("INSERT OR IGNORE INTO daily_text VALUES(?,?,?)",
-                       (period_key, destination, json.dumps(list(chunks), ensure_ascii=False)))
+            inserted = db.execute("INSERT OR IGNORE INTO daily_text VALUES(?,?,?)",
+                                  (period_key, destination, json.dumps(list(chunks), ensure_ascii=False)))
+            if inserted.rowcount == 1 and visible is not None:
+                db.execute("""CREATE TABLE IF NOT EXISTS daily_ids (
+                    day TEXT, destination TEXT, ids TEXT NOT NULL, PRIMARY KEY(day, destination))""")
+                db.execute("INSERT INTO daily_ids VALUES(?,?,?)",
+                           (period_key, destination, json.dumps(sorted(visible))))
             return json.loads(db.execute("SELECT chunks FROM daily_text WHERE day=? AND destination=?",
                                          (period_key, destination)).fetchone()[0])
 
@@ -1099,9 +1125,10 @@ class ReportRunner:
         projects, transactions = self._reader.read()
         if report_type == "daily":
             previous = self._ledger.previous_daily(period.key, self._destination)
-            report, text = daily_text(period, projects, transactions, previous)
+            prior_ids = self._ledger.daily_ids(previous, self._destination)
+            report, text, visible = daily_text(period, projects, transactions, previous, prior_ids)
             chunks = self._ledger.freeze_daily(period.key, self._destination,
-                chunk_telegram_text(text, limit=self._telegram_limit))
+                chunk_telegram_text(text, limit=self._telegram_limit), visible)
         else:
             report = aggregate_report(report_type, period, projects, transactions)
             chunks = chunk_telegram_text(render_telegram(report), limit=self._telegram_limit)

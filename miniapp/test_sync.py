@@ -33,6 +33,17 @@ class ExportTests(unittest.TestCase):
         self.assertNotIn('private', json.dumps(result))
         self.assertEqual([100], [item['amount'] for item in result['rows']])
 
+    def test_live_view_rejects_pilot_books_and_mixed_snapshots(self):
+        projects = [dict(project_id="TSK-a", company_id="TSK", company_name="Alpha", job_name="A")]
+        row = dict(self.row, project_id="TSK-a", company_id="TSK")
+        ids = {"private-identifier": ("TSK", "TSK-a")}
+        self.assertEqual(summarize(projects, [row], ids, Reporting, live=True)["scope"], "live-v1")
+        for rejected in (self.projects, projects + self.projects):
+            with self.assertRaises(ValueError):
+                summarize(rejected, [row], ids, Reporting, live=True)
+        with self.assertRaises(ValueError):
+            summarize(projects, [row], ids, Reporting)
+
     def test_confirmed_ids_must_match_in_both_directions(self):
         extra = dict(self.row, transaction_id='missing', amount='2500.00')
         owned = dict(self.ids, missing=('PILOT-01','PILOT-01-a'))

@@ -1,4 +1,4 @@
-"""Opt-in, single-owner staging routing. No external writes before confirmation."""
+"""Opt-in, single-owner routing. No external writes before confirmation."""
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -13,6 +13,7 @@ import unicodedata
 
 ROOT = Path("/data/lekza-staging")
 CONFIG = ROOT / "state/company-books.json"
+LIVE_ROOT = Path("/data/lekza-live")
 GENERAL = "ส่วนกลาง"
 EXPENSE = {"materials": ("ค่าวัสดุ", "วัสดุก่อสร้าง"), "labor": ("ค่าแรง",),
            "transport": ("ค่าขนส่ง",), "contractor": ("ค่าผู้รับเหมา", "ค่าจ้างเหมา"),
@@ -42,7 +43,34 @@ def project_id(company, project):
     return company + "-" + hashlib.sha256(normalize(project).encode()).hexdigest()[:16]
 
 
+def live_config(env):
+    """Dedicated owner, fresh state and one writable company. No pilot defaults."""
+    check(env["LEKZA_RUNTIME_ENV"] == "production" and env["LEKZA_LIVE_COMPANY"] == "TSK")
+    path = LIVE_ROOT / "state/company-books.json"
+    check(path.resolve(strict=True) == path)
+    data = json.loads(path.read_text(encoding="utf8"))
+    check(data["scope"] == "live-v1" and set(data["books"]) == {"TSK"})
+    book = data["books"]["TSK"]
+    check(data["owner"].isdecimal() and data["owner"] == env["LEKZA_REPORT_TELEGRAM_CHAT_ID"]
+          == env["LEKZA_REPORT_TELEGRAM_USER_IDS"] == env["TELEGRAM_ALLOWED_USERS"])
+    check(data["bot"].isdecimal() and data["bot"] == env["TELEGRAM_BOT_TOKEN"].split(":")[0]
+          and env["TELEGRAM_BOT_TOKEN"] == env["LEKZA_REPORT_TELEGRAM_BOT_TOKEN"])
+    check(not env.get("LEKZA_REPORT_TELEGRAM_THREAD_ID") and env["LEKZA_TENANT_ID"] == "TSK")
+    check(book["sheet"] == env["LEKZA_ACCOUNTING_SPREADSHEET_ID"] and book["sheet"])
+    check(book["folder"] == env["LEKZA_SLIP_FOLDER_ID"] and book["folder"])
+    check(data["watch_names"] and all(isinstance(s, str) and party_key(s) for s in data["watch_names"]))
+    for key, filename in (("LEKZA_TRANSACTION_STATE_DB", "transactions.db"),
+                          ("LEKZA_REPORT_LEDGER_DB", "deliveries.db")):
+        db = LIVE_ROOT / "state" / filename
+        check(Path(env[key]) == db and db.resolve() == db)
+    digest = hashlib.sha256(("lekza-live-v1/" + data["bot"] + "/" + data["owner"]).encode())
+    check(data["owner_check"] == digest.hexdigest())
+    return data
+
+
 def config(env):
+    if env.get("LEKZA_RUNTIME_ENV") == "production" and ("LEKZA_LIVE_COMPANY" in env or LIVE_ROOT.exists()):
+        return live_config(env)
     if env.get("LEKZA_RUNTIME_ENV") != "staging" or env.get("LEKZA_STAGING_DATA_ROOT") != str(ROOT):
         return None
     if not CONFIG.exists():
@@ -50,6 +78,7 @@ def config(env):
         return None
     check(CONFIG.resolve() == CONFIG and Path(env["LEKZA_TRANSACTION_STATE_DB"]).resolve() == ROOT/"state/transactions.db")
     data = json.loads(CONFIG.read_text(encoding="utf8"))
+    check(data.get("scope", "pilot-v1") == "pilot-v1")
     check(data["owner"] == env["LEKZA_STAGING_TELEGRAM_USER_IDS"] == env["LEKZA_STAGING_TELEGRAM_CHAT_IDS"])
     check(data["bot"] == env["LEKZA_STAGING_TELEGRAM_BOT_IDS"] == env["TELEGRAM_BOT_TOKEN"].partition(":")[0])
     books = data["books"]
@@ -69,7 +98,7 @@ def unique(values):
 def read_books(reader, settings):
     """Combine owner reports only, preserving each book's canonical project IDs."""
     from copy import copy
-    path = ROOT/"state/transactions.db"
+    path = (LIVE_ROOT if settings.get("scope") == "live-v1" else ROOT)/"state/transactions.db"
     generation = audit_generation(path)
     projects, transactions, seen = [], [], set()
     for code, book in settings["books"].items():
@@ -111,6 +140,13 @@ def transaction_key(t):
     status = str(t.get("status") or "").strip()
     check(tid and status in {"deleted", "confirmed"})
     return tid, status
+
+
+def on_hold(settings, fields):
+    # A watched company has no writable book here, even for third-party slips.
+    watched = {party_key(s) for s in settings.get("watch_names", [])}
+    return (any(party_key(fields.get(k)) in watched for k in ("payer", "payee"))
+            or transfer(settings["books"], fields))
 
 
 def transfer(books, fields):
@@ -231,11 +267,16 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
         def save(self, transaction_id, **actor):
             r = flow.get_transaction(transaction_id, **actor)
             code = r.get("company_id")
-            check(not transfer(books, r["ocr_fields"]))
+            check(not on_hold(settings, r["ocr_fields"]))
             check(code in books and actor["telegram_user_id"] == actor["chat_id"] == settings["owner"])
             check(project_id(code, name(r["project"])) == r["project_id"])
             with serialize_writes(flow._store.path):
-                audit_generation(flow._store.path)
+                try:
+                    audit_generation(flow._store.path)
+                except ValueError as exc:
+                    # A correction began after the callback preflight. Preserve
+                    # a retryable checkpoint instead of stranding confirmed_intent.
+                    raise RuntimeError("Correction recovery in progress") from exc
                 if jobs and r["current_state"] != "confirmed":
                     existing = jobs.catalog(code).get(r["project_id"])
                     check(existing["state"] == "active" if existing else r["new_project"])
@@ -329,7 +370,12 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                 r = flow.get_transaction(ident.transaction_id, **actor)
                 state, action = r["current_state"], ident.action
                 if action != "cancel":
-                    check(not transfer(books, r["ocr_fields"]))
+                    check(not on_hold(settings, r["ocr_fields"]))
+                if action in ("confirm", "retry") and state != "confirmed":
+                    try:
+                        audit_generation(flow._store.path)
+                    except ValueError:
+                        return self._flow_error(ValueError("กรุณาใช้ /job resume ให้เสร็จก่อน แล้วกดปุ่มเดิมอีกครั้ง"))
                 if r.get("company_id") is None or action in ("cancel","select_manual","retry","confirm"):
                     if r.get("company_id") is not None and action == "confirm" and state == "waiting_review":
                         check(r["company_id"] in books and r["project_id"] == project_id(r["company_id"], name(r["project"])))
@@ -374,7 +420,7 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
         def handle_manual_input(self, transaction_id, expected_version, text, *, pending_manual_input=None, **actor):
             try:
                 r = flow.get_transaction(transaction_id, **actor)
-                check(not transfer(books, r["ocr_fields"]))
+                check(not on_hold(settings, r["ocr_fields"]))
                 if r.get("company_id") is None:
                     return super().handle_manual_input(transaction_id, expected_version, text,
                         pending_manual_input=pending_manual_input, **actor)
@@ -407,7 +453,7 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
             prompt = super().render(transaction_id, **actor)
             r = flow.get_transaction(transaction_id, **actor)
             code = r.get("company_id")
-            if r["current_state"].startswith("waiting_") and transfer(books, r["ocr_fields"]):
+            if r["current_state"].startswith("waiting_") and on_hold(settings, r["ocr_fields"]):
                 prompt["text"] = "รอตรวจ · พบการโอนระหว่างกิจการ งดลงรายรับหรือรายจ่ายจนกว่าจะตรวจสอบ"
                 prompt["buttons"] = [dict(label="ยกเลิก", callback_data=wiring.encode_callback(
                     transaction_id, r["version"], "cancel"))]

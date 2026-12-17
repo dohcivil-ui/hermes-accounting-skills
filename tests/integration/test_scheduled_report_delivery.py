@@ -313,6 +313,19 @@ class ReportRunnerDeliveryTests(unittest.TestCase):
                 self.assertEqual(0,self.runner(telegram_limit=100).run("daily",now).delivered)
         self.assertEqual(len(self.sender.sent),3)
 
+    def test_pre_cutoff_write_visible_only_after_freeze(self):
+        day = datetime.fromisoformat("2026-12-31T21:01:00+07:00")
+        row = self.reader._session.transactions.pop(1)
+        self.runner().run("daily", day)
+        row[2], row[17] = "2026-12-31", "2026-12-31T20:59:59+07:00"
+        self.reader._session.transactions.append(row)
+        self.assertEqual(self.runner().run("daily", day).delivered, 0)
+        for date in ("2027-01-01", "2027-01-02"):
+            self.runner().run("daily", datetime.fromisoformat(date+"T21:01:00+07:00"))
+            text = self.sender.sent[-1][2]
+            self.assertNotIn("500.00", text.split("ยืนยันย้อนหลัง")[0])
+            self.assertEqual(text.count("500.00"), int(date == "2027-01-01"))
+
     def test_daily_gap_carries_late_and_missed_day_once(self):
         row = self.reader._session.transactions[1]
         row[2], row[17] = "2026-12-31", "2026-12-31T14:05:00Z"

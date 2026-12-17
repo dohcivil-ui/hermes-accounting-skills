@@ -1,4 +1,4 @@
-"""Owner-scoped staging export. No secrets, personal names or slip links in output."""
+"""Owner-scoped export. No secrets, personal names or slip links in output."""
 import base64
 from copy import copy
 import hashlib
@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import time
+from urllib.parse import urlsplit
 from contextlib import closing
 
 import requests
@@ -19,9 +20,9 @@ def guard(value):
         raise ValueError("staging export rejected")
 
 
-def summarize(projects, transactions, owned, reporting):
+def summarize(projects, transactions, owned, reporting, *, live=False):
     companies = {p["company_id"]: p["company_name"] for p in projects}
-    guard(set(companies) == {"PILOT-01", "PILOT-02"})
+    guard(set(companies) == ({"TSK"} if live else {"PILOT-01", "PILOT-02"}))
     names = {p["project_id"]: p["job_name"] for p in projects}
     parent = {p["project_id"]: p["company_id"] for p in projects}
     guard(len(names) == len(projects) and all(k.startswith(v + "-") for k,v in parent.items()))
@@ -45,20 +46,22 @@ def summarize(projects, transactions, owned, reporting):
                          amount=int(cents), category=t["category"] or "-", type=t["type"],
                          confirmed=True, note="", payer="-", payee="-"))
     guard(seen == set(owned))
-    return dict(scope="pilot-v1", stamp=int(time.time()), rows=rows, names=names,
+    return dict(scope="live-v1" if live else "pilot-v1", stamp=int(time.time()), rows=rows, names=names,
                 companies=companies, parent=parent)
 
 
-def add_changes(view, conn, uid):
+def add_changes(view, conn, uid, history=None):
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='slip_changes'").fetchone():
         return
     records = {r["id"]: r for r in view["rows"]}
     for tid, stamp, old, new, done in conn.execute("""SELECT tid, stamp, before_json, after_json, done
             FROM slip_changes WHERE actor=? ORDER BY rowid DESC""", (uid,)):
         guard(done)
+        a, b = json.loads(old), json.loads(new)
+        if history is not None:
+            history.update((a["project_id"], b["project_id"]))
         row = records.get(hashlib.sha256(tid.encode()).hexdigest()[:16])
         if row:
-            a, b = json.loads(old), json.loads(new)
             changes = [[k, a[k], b[k]] for k in ("company", "project", "category") if a[k] != b[k]]
             row.setdefault("history", []).append(dict(time=stamp, actor="เจ้าของบัญชี", changes=changes))
 
@@ -84,9 +87,20 @@ def add_jobs(view, reader, settings, history, job_module):
 
 
 def _publish(payload, signing_key):
+    origin_file = signing_key.with_name("dashboard-origin.txt")
+    guard(origin_file.resolve(strict=True) == origin_file)
+    origin = origin_file.read_text(encoding="ascii").strip()
+    url = urlsplit(origin)
+    guard(url.hostname and origin == "https://" + url.hostname)
+    live = payload["scope"] in ("live-v1", "live-stale-v1")
+    guard(live == (os.environ["LEKZA_RUNTIME_ENV"] == "production"))
+    is_pilot = hashlib.sha256(origin.encode()).hexdigest() == "7b5dabf21f391df9ee32c91f54dbc4a1a68a5f4840f5f0a3ec1bded3a5e27967"
+    guard(is_pilot != live)
+    if live:
+        guard(hashlib.sha256(origin.encode()).hexdigest() == os.environ["LEKZA_LIVE_DASHBOARD_SHA256"])
     view = json.dumps(payload, ensure_ascii=True)
     sig = Ed25519PrivateKey.from_private_bytes(signing_key.read_bytes()).sign(view.encode())
-    res = requests.post("https://lekzaworks-tg-pilot-261216.suriya-p99.chatgpt.site/api/snapshot",
+    res = requests.post(origin + "/api/snapshot",
                         json=dict(payload=view, signature=base64.urlsafe_b64encode(sig).decode()),
                         timeout=20, allow_redirects=False)
     guard(res.status_code == 200 and res.json().get("updated") is True)
@@ -94,6 +108,11 @@ def _publish(payload, signing_key):
 
 def sync(settings=None):
     e = os.environ
+    if e.get("LEKZA_RUNTIME_ENV") == "production":
+        guard(e.get("LEKZA_LIVE_COMPANY") == "TSK" and settings and settings.get("scope") == "live-v1")
+        guard(set(settings["books"]) == {"TSK"} and settings["owner"] == e["LEKZA_REPORT_TELEGRAM_CHAT_ID"])
+        guard(settings["bot"] == e["TELEGRAM_BOT_TOKEN"].split(":")[0])
+        return _export(settings, Path("/data/lekza-live"), settings["owner"], live=True)
     root = Path("/data/lekza-staging")
     guard(e["LEKZA_RUNTIME_ENV"] == "staging" and e["LEKZA_STAGING_DATA_ROOT"] == str(root))
     guard(root.resolve(strict=True) == root)
@@ -102,16 +121,21 @@ def sync(settings=None):
     guard(settings and uid == settings["owner"] and e["LEKZA_STAGING_TELEGRAM_BOT_IDS"] == settings["bot"])
     digest = hashlib.sha256(("lekza-tg-pilot-261216/" + settings["bot"] + "/" + uid).encode())
     guard(digest.hexdigest() == settings["owner_check"])
+    return _export(settings, root, uid, live=False)
+
+
+def _export(settings, root, uid, *, live):
+    guard(root.resolve(strict=True) == root)
     db = root / "state/transactions.db"
     signing_key = root / "state/mini-dashboard-signing.key"
-    guard(str(db) == e["LEKZA_TRANSACTION_STATE_DB"] and db.resolve(strict=True) == db)
+    guard(str(db) == os.environ["LEKZA_TRANSACTION_STATE_DB"] and db.resolve(strict=True) == db)
     guard(signing_key.resolve(strict=True) == signing_key)
     started = int(time.time())
     try:
         payload = _collect(settings, db, uid)
     except Exception:
         # No partial ledger or identifiers may leave the host on failure.
-        _publish(dict(scope="pilot-stale-v1", stamp=started), signing_key)
+        _publish(dict(scope="live-stale-v1" if live else "pilot-stale-v1", stamp=started), signing_key)
         raise
     payload["stamp"] = started
     _publish(payload, signing_key)
@@ -132,9 +156,9 @@ def _collect(settings, db, uid):
     history.update(t["project_id"] for t in tx)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import project_jobs
-    payload = summarize(projects, tx, owned, q._reporting_module())
+    payload = summarize(projects, tx, owned, q._reporting_module(), live=settings.get("scope") == "live-v1")
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-        add_changes(payload, conn, uid)
+        add_changes(payload, conn, uid, history)
     add_jobs(payload, reader, settings, history, project_jobs)
     return payload
 

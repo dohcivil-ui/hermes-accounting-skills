@@ -43,7 +43,8 @@ const sample=()=>{
 }
 let mode='demo',page='home',period='today',filter='all',project='',days=7,query='',current,source=[],asof=''
 const live=!!document.querySelector('meta[name="lekza-api"]')
-const qa=live&&typeof location!=='undefined'&&new URLSearchParams(location.search).get('qa')==='1'
+const production=false
+const qa=!production&&live&&typeof location!=='undefined'&&new URLSearchParams(location.search).get('qa')==='1'
 let stale=false
 const notice=()=>stale?'<div class="panel" role="alert">ยอดยังไม่อัปเดต · กำลังแสดงยอดล่าสุดที่ตรวจผ่าน กรุณาตรวจสอบการซิงก์ก่อนใช้ยอด</div>':''
 const key=()=> 'lekza.v1.'+mode
@@ -429,7 +430,7 @@ async function connect(){
     if(res.status===403)return showEntry('denied')
     if(!res.ok)throw Error()
     const snapshot=await res.json()
-    if(qa?snapshot.scope!=='qa-v1':snapshot.scope==='qa-v1')throw Error()
+    if(production?snapshot.scope!=='live-v1':qa?snapshot.scope!=='qa-v1':['live-v1','qa-v1'].includes(snapshot.scope))throw Error()
     stale=!!snapshot.stale
     if(!snapshot.companies||!snapshot.parent)throw Error()
     companies=snapshot.companies;owners=snapshot.parent

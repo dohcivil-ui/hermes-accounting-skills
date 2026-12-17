@@ -180,8 +180,15 @@ class Jobs:
     def sheet(self, co):
         return self.google.GoogleSheetsAdapter(self.settings["books"][co]["sheet"], self.provider)
 
-    @staticmethod
-    def get(sheet, tab, cols):
+    def get(self, sheet, tab, cols):
+        if cols != "1:1":
+            header = self.get(sheet, tab, "1:1")
+            require(header and tuple(header[0]) == {
+                "Projects": self.google.PROJECTS_SCHEMA,
+                "Transactions": self.google.TRANSACTIONS_SCHEMA,
+                "Project_Summary": SUMMARY,
+                "Project_Audit": AUDIT,
+            }[tab])
         reply = sheet._request("get", f"{sheet.API}/{sheet.spreadsheet_id}/values/{tab}!{cols}",
                                params={"valueRenderOption": "UNFORMATTED_VALUE"})
         require(reply.status_code == 200)
@@ -246,7 +253,12 @@ class Jobs:
         with closing(sqlite3.connect(self.path.as_uri()+"?mode=ro", uri=True)) as db:
             states = [r[0] for r in db.execute(
                 "SELECT current_state FROM transaction_state WHERE project_id=?", (pid,))]
-        return bool(states), any(s not in ("cancelled", "confirmed") for s in states)
+            historical = False
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='slip_changes'").fetchone():
+                historical = any(json.loads(location)["project_id"] == pid
+                                 for pair in db.execute("SELECT before_json, after_json FROM slip_changes")
+                                 for location in pair)
+        return bool(states) or historical, any(s not in ("cancelled", "confirmed") for s in states)
 
     def write(self, co, jobs, rows, ids, action=None, old=None, new=None, ticket=None, *, correction=None):
         sheet = self.sheet(co)
@@ -398,7 +410,7 @@ class Jobs:
         require(len(matches) == 1, "ไม่พบรหัสที่ตรงเพียงรายการเดียว")
         record = matches[0]
         tid, source = record["transaction_id"], record["company_id"]
-        require(source in books and not self.pilot.transfer(books, json.loads(record["ocr_fields_json"])))
+        require(source in books and not self.pilot.on_hold(self.settings, json.loads(record["ocr_fields_json"])))
         data = {code: self.read(code) for code in books}
         found = [(co, t) for co, (_, rows, _) in data.items() for t in rows
                  if t["transaction_id"] == tid and t["status"] == "confirmed"]
@@ -539,19 +551,19 @@ class Jobs:
                 lines.append(co + " · " + book["name"])
                 for item in self.catalog(co).values():
                     lines.append(item["name"] + " · " + STATES[item["state"]] + "\n" + item["id"])
-            lines.append("/job create PILOT-01 ชื่อโครงการ\n/job value รหัสโครงการ ค่างาน\n"
+            lines.append(f"/job create {next(iter(self.settings['books']))} ชื่อโครงการ\n/job value รหัสโครงการ ค่างาน\n"
                          "/job customer รหัสโครงการ ชื่อลูกค้า\n/job pdf รหัสโครงการ")
             lines.append("/job correct LK-xxxxxxxx รหัสโครงการ หมวด\nดูรหัส LK จากรายละเอียดใน Dashboard")
             return {"text": "\n".join(lines)[:4000]}
         # Value links carry integer satang. Revalidate the amount before a preview.
-        match = re.fullmatch(r"/start job_(close|reopen|archive|restore|delete|pdf|value)_(PILOT-0[12]-[0-9a-f]{16})(?:_(\d{1,12}))?", text)
+        match = re.fullmatch(r"/start job_(close|reopen|archive|restore|delete|pdf|value)_((?:PILOT-0[12]|TSK)-[0-9a-f]{16})(?:_(\d{1,12}))?", text)
         if match:
             op, pid, amount = match.groups()
             require(bool(amount) == (op == "value"))
             arg = str(Decimal(amount) / 100) if amount else ""
         else:
             parts = text.split(maxsplit=3)
-            require(len(parts) >= 3 and parts[0] == "/job", "ใช้ /job create PILOT-01 ชื่อโครงการ")
+            require(len(parts) >= 3 and parts[0] == "/job", "ใช้ /job create รหัสกิจการ ชื่อโครงการ")
             op, pid = parts[1:3]
             arg = parts[3].strip() if len(parts) == 4 else ""
             require(op in ACTIONS or op == "pdf")

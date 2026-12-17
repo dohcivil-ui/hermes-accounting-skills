@@ -271,6 +271,11 @@ def _pilot_date_evidence(result, mappings):
     return None, bool(dates)
 
 
+def _company_dates():
+    return os.environ.get("LEKZA_RUNTIME_ENV") == "staging" or (
+        os.environ.get("LEKZA_RUNTIME_ENV") == "production" and os.environ.get("LEKZA_LIVE_COMPANY") == "TSK")
+
+
 def _structured_date(ocr_result):
     mappings = []
     parsed = ocr_result.get("parsed")
@@ -285,7 +290,7 @@ def _structured_date(ocr_result):
         ):
             if isinstance(candidate, dict):
                 mappings.append(candidate)
-    if os.environ.get("LEKZA_RUNTIME_ENV") == "staging":
+    if _company_dates():
         return _pilot_date_evidence(ocr_result, mappings)
     dates = {
         normalized
@@ -468,7 +473,7 @@ def _normalize_ocr_result_for_handoff(ocr_result):
     if normalized_date is not None:
         parsed["date"] = normalized_date
     rejected = _add_labeled_text_fields(parsed, ocr_result)
-    if ambiguous and os.environ.get("LEKZA_RUNTIME_ENV") == "staging":
+    if ambiguous and _company_dates():
         parsed.pop("date", None)
         rejected.add("date")
     if rejected:
@@ -502,6 +507,14 @@ def _telegram_bot_id(gateway):
 def _authorize_runtime_actor(source, gateway):
     guard = _staging_guard()
     mode = guard.validate_runtime_environment()
+    if mode == "production" and ("LEKZA_LIVE_COMPANY" in os.environ or Path("/data/lekza-live").exists()):
+        spec = importlib.util.spec_from_file_location("lekza_live", Path(__file__).with_name("company_pilot.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        live = module.live_config(os.environ)
+        if (_telegram_bot_id(gateway) != live["bot"] or str(source.chat_id) != live["owner"]
+                or str(source.user_id) != live["owner"]):
+            raise PermissionError("Private owner chat required")
     if mode == "staging":
         guard.validate_staging_ocr_actor(
             _telegram_bot_id(gateway),
@@ -803,7 +816,7 @@ def _add_extracted_date(ocr_result, image_path, *, ambiguous=False):
         extracted_date = call_akson_date_extraction(image_path)
     except Exception:
         extracted_date = None
-    if os.environ.get("LEKZA_RUNTIME_ENV") == "staging":
+    if _company_dates():
         normalized_date = _pilot_slip_date(extracted_date)
     else:
         normalized_date = _normalize_slip_date(extracted_date, buddhist_era=True)

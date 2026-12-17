@@ -52,6 +52,15 @@ def _load_runtime_module(name, path):
     return module
 
 
+def _live_company():
+    return (os.environ.get("LEKZA_RUNTIME_ENV") == "production" and
+            ("LEKZA_LIVE_COMPANY" in os.environ or Path("/data/lekza-live").exists()))
+
+
+def _company_menu():
+    return os.environ.get("LEKZA_RUNTIME_ENV") == "staging" or _live_company()
+
+
 def _controller_from_environment():
     global _CONTROLLER
     if _CONTROLLER is not None:
@@ -99,8 +108,8 @@ def _controller_from_environment():
                 os.environ.get("LEKZA_PROMPT_DELIVERY_LEASE_SECONDS", "120")
             ),
         )
-        if runtime_mode == "staging" and any(Path("/data/lekza-staging/state", f).exists()
-                for f in ("company-books.json", "mini-dashboard-signing.key")):
+        if _live_company() or (runtime_mode == "staging" and any(Path("/data/lekza-staging/state", f).exists()
+                for f in ("company-books.json", "mini-dashboard-signing.key"))):
             pilot = _load_runtime_module("lekza_company_pilot", bridge / "company_pilot.py")
             settings = pilot.config(os.environ)
             if not settings:
@@ -178,6 +187,10 @@ def _validate_staging_actor(chat_id, telegram_user_id):
     runtime_mode = guard.validate_runtime_environment()
     if runtime_mode == "staging":
         guard.validate_staging_actor(str(chat_id), str(telegram_user_id))
+    elif _live_company():
+        live = _load_runtime_module("lekza_company_pilot", bridge / "company_pilot.py").live_config(os.environ)
+        if str(chat_id) != live["owner"] or str(telegram_user_id) != live["owner"]:
+            raise PermissionError("Private owner chat required")
 
 
 def _is_manual_pdf_command(text):
@@ -274,7 +287,7 @@ def _menu_keyboard():
 
 
 def _menu_summary(action, now):
-    """Read only the two staging books. Keep chat shortcuts out of slip input."""
+    """Require the expected company set before displaying any totals."""
     scripts = _reporting_scripts_path()
     query = _load_runtime_module(
         "lekza_menu_queries",
@@ -282,11 +295,13 @@ def _menu_summary(action, now):
     )
     reporting = _load_runtime_module("scheduled_reporting", scripts / "scheduled_reporting.py")
     projects, rows = query.build_reader().read()
-    if {p.get("company_id") for p in projects} != {"PILOT-01", "PILOT-02"}:
+    expected = {"TSK"} if _live_company() else {"PILOT-01", "PILOT-02"}
+    if {p.get("company_id") for p in projects} != expected:
         raise ValueError("Company books unavailable")
     period = reporting.current_month_period(now)
     report = reporting.aggregate_report("monthly", period, projects, rows)
-    lines = [f"Staging · {period.start:%d/%m/%Y} – {period.end:%d/%m/%Y}"]
+    label = "Lekza" if _live_company() else "Staging"
+    lines = [f"{label} · {period.start:%d/%m/%Y} – {period.end:%d/%m/%Y}"]
     if action == "recent":
         dated = [(reporting._transaction_date(r["date"]), i, r)
                  for i, r in enumerate(rows) if r["status"].strip() == "confirmed"]
@@ -345,7 +360,7 @@ async def _chat_shortcut(message, action, chat, user):
         if action == "menu":
             parts = ["เลือกเมนูด้านล่าง หรือกด Dashboard เพื่อดูภาพรวมใน Mini App"]
         elif action == "slip":
-            parts = ["กดปุ่มแนบไฟล์แล้วเลือกรูปสลิปทดสอบ ใส่คำบรรยาย เช่น\n"
+            parts = ["กดปุ่มแนบไฟล์แล้วเลือกรูปสลิป ใส่คำบรรยาย เช่น\n"
                      "ชื่อกิจการ | โครงการ ถนน A | ค่าวัสดุ\n"
                      "ตรวจเลขอ้างอิง ยอดเงิน และกิจการก่อนกดยืนยัน"]
         else:
@@ -432,10 +447,10 @@ def _patch_module(mod_name, *, strict=False):
         message = getattr(update, "message", None) or getattr(update, "effective_message", None)
         raw = (getattr(message, "text", None) or "").strip()
         command = raw.lower()
-        if os.environ.get("LEKZA_RUNTIME_ENV") == "staging" and (raw == "/job" or raw.startswith(("/job ", "/start job_"))):
+        if _company_menu() and (raw == "/job" or raw.startswith(("/job ", "/start job_"))):
             return await job_command(message, raw)
-        if (os.environ.get("LEKZA_RUNTIME_ENV") == "staging"
-                and command in ("/start", "/start@lekza_hermes_staging_bot", "/menu")):
+        if _company_menu() and (command in ("/start", "/menu") or
+                (not _live_company() and command == "/start@lekza_hermes_staging_bot")):
             chat = str(getattr(message, "chat_id", None) or "")
             user = str(getattr(getattr(message, "from_user", None), "id", None) or "")
             try:
@@ -448,7 +463,7 @@ def _patch_module(mod_name, *, strict=False):
     async def handle_callback(self, update, context, _original=original_callback):
         query = getattr(update, "callback_query", None)
         data = str(getattr(query, "data", "") or "")
-        if data.startswith("job:") and os.environ.get("LEKZA_RUNTIME_ENV") == "staging":
+        if data.startswith("job:") and _company_menu():
             chat = str(getattr(getattr(query, "message", None), "chat_id", ""))
             user = str(getattr(getattr(query, "from_user", None), "id", ""))
             try:
@@ -520,9 +535,9 @@ def _patch_module(mod_name, *, strict=False):
             bool(text),
         )
         if text:
-            if os.environ.get("LEKZA_RUNTIME_ENV") == "staging" and (text == "/job" or text.startswith(("/job ", "/start job_"))):
+            if _company_menu() and (text == "/job" or text.startswith(("/job ", "/start job_"))):
                 return await job_command(message, text)
-            if os.environ.get("LEKZA_RUNTIME_ENV") == "staging" and text in _CHAT_ACTIONS:
+            if _company_menu() and text in _CHAT_ACTIONS:
                 return await _chat_shortcut(
                     message, _CHAT_ACTIONS[text], str(chat_id_value or ""), str(user_id_value or "")
                 )
@@ -621,7 +636,7 @@ def _patch_module(mod_name, *, strict=False):
 
     setattr(adapter_cls, "_handle_callback_query", handle_callback)
     setattr(adapter_cls, "_handle_text_message", handle_text)
-    if callable(original_command) and os.environ.get("LEKZA_RUNTIME_ENV") == "staging":
+    if callable(original_command) and _company_menu():
         setattr(adapter_cls, "_handle_command", handle_command)
     setattr(adapter_cls, "send_lekza_transaction_prompt", send_lekza_transaction_prompt)
     setattr(adapter_cls, _PATCH_ATTR, True)
@@ -734,7 +749,7 @@ def _rebind_registered_handlers(adapter):
         "_handle_text_message": ("text", adapter._handle_text_message),
         "_handle_callback_query": ("callback", adapter._handle_callback_query),
     }
-    if (os.environ.get("LEKZA_RUNTIME_ENV") == "staging"
+    if (_company_menu()
             and callable(getattr(adapter, "_handle_command", None))):
         replacements["_handle_command"] = ("command", adapter._handle_command)
     for group in handlers.values():
