@@ -1,5 +1,42 @@
 # Lekza Master Roadmap
 
+## Company pilot checkpoint — 2026-12-16
+
+The G2 rollout is a separate acceptance track within this roadmap. It does
+not establish completion of all the numbered phases below.
+
+- Verified on Staging with synthetic data: Telegram slip review, one expense
+  confirmation, SQLite/Sheets/Drive reconciliation, project totals, category
+  follow-up and delivery of a Thai current-month PDF on request.
+- Tested locally: income and expense across two projects, scheduled daily,
+  weekly and month-end output, replay suppression and duplicate ID rejection.
+- Verified the owner-only Telegram dashboard and both pilot filters against
+  a signed staging snapshot. Audited corrections, the transfer hold and
+  the daily cutoff have local regression coverage. Isolated Google correction,
+  close, Telegram test delivery, PDF and browser snapshot checks passed.
+  The Staging QA move survived a lost Drive response. The signed Telegram
+  Web view retained verified totals during a mismatch and recovered on refresh.
+  Check the QA button on a native phone before approving cutover.
+- Verified separate staging books and folders, same-named projects, caption
+  routing, confirmation, cross-company duplicate suppression, similarity
+  warnings and dashboard refresh. Both company filters agree with chat totals.
+- Verified all six main-chat shortcuts on Telegram Web, including PDF delivery.
+  Check keyboard visibility and recovery with เมนู on native phone clients.
+- Staging exposes contract values, lifetime results and PDF export. Verified
+  a cancelled value preview and preservation of both company books. Confirmed
+  create, value, close, reopen, archive, restore and empty-job deletion
+  passed in a disposable Staging book.
+- Keep synthetic records away from real accounts. Confirm project ownership,
+  arrange durable Google authorization and test representative redacted slips.
+- Daily delivery arrived once at 21:01 Bangkok on the pre-update build.
+  Verify the updated daily cutoff on its next scheduled run. Sunday and
+  month-end deliveries remain follow-up checks.
+- Production routing, owner verification, signing keys and a dedicated
+  Dashboard endpoint need a separate cutover review. Never reuse pilot
+  bindings for the live bot.
+- Review the full candidate and its rollback, then follow the release policy
+  before any Production deployment. Preserve historical transactions on rollback.
+
 ## Roadmap gates
 
 - Phase 0 establishes the approved Hostinger runtime snapshot as the baseline for the initial sync.

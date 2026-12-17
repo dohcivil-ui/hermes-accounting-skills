@@ -29,6 +29,32 @@ CLIENT_ID_ENV = "LEKZA_GOOGLE_CLIENT_ID"
 CLIENT_SECRET_ENV = "LEKZA_GOOGLE_CLIENT_SECRET"
 REFRESH_TOKEN_ENV = "LEKZA_GOOGLE_REFRESH_TOKEN"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
+STAGING_ROOT = Path("/data/lekza-staging")
+
+
+def _staging_grant(env):
+    """An atomic change of grant must never mix old and new OAuth fields."""
+    if env.get("LEKZA_RUNTIME_ENV") != "staging":
+        return None
+    path = STAGING_ROOT / "state/google-personal.json"
+    if not path.exists() and not path.is_symlink():
+        return None
+    try:
+        if (env["LEKZA_STAGING_DATA_ROOT"] != str(STAGING_ROOT)
+                or path.resolve(strict=True) != path or not path.is_file()
+                or (os.name == "posix" and (path.stat().st_mode & 0o077 or path.stat().st_uid != os.geteuid()))):
+            raise ValueError
+        grant = json.loads(path.read_text(encoding="utf-8"))
+        if (not grant["bot"].isdecimal() or grant["bot"] != env["LEKZA_STAGING_TELEGRAM_BOT_IDS"]
+                or grant["bot"] != env["TELEGRAM_BOT_TOKEN"].partition(":")[0]
+                or grant["sheet"] != env[SPREADSHEET_ENV]):
+            raise ValueError
+        values = tuple(grant[k] for k in ("client_id", "client_secret", "refresh_token"))
+        if all(isinstance(v, str) and v.strip() for v in values):
+            return values
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        pass
+    raise ValueError("Invalid Staging Google grant")
 
 TRANSACTIONS_SCHEMA = (
     "transaction_id", "reference_no", "date", "payer", "payee",
@@ -131,6 +157,9 @@ class RefreshingTokenProvider:
     @classmethod
     def from_environment(cls, environ=None, *, session=None, timeout=10):
         environment = os.environ if environ is None else environ
+        personal = _staging_grant(environment)
+        if personal:
+            return cls(*personal, session=session, timeout=timeout)
         legacy = str(environment.get(ACCESS_TOKEN_ENV) or "").strip()
         credentials = tuple(str(environment.get(name) or "").strip() for name in (
             CLIENT_ID_ENV, CLIENT_SECRET_ENV, REFRESH_TOKEN_ENV
@@ -300,6 +329,26 @@ class GoogleDriveAdapter(_GoogleRestAdapter):
             raise GoogleAdapterError("Drive file is missing")
         return result
 
+    def relocate(self, transaction_id, file_id, destination):
+        """Resume an interrupted move only for the same tagged Drive object."""
+        expected = str(uuid.UUID(str(transaction_id)))
+        url = f"{self.API}/files/{urllib.parse.quote(file_id, safe='')}"
+        params = {"fields": "id,webViewLink,appProperties,parents"}
+        response = self._request("get", url, params=params)
+        if response.status_code != 200:
+            raise GoogleAdapterError("Cannot verify slip location")
+        item = response.json()
+        if item.get("parents") == [destination.folder_id]:
+            return destination._validate_file(item, file_id, expected)
+        self._validate_file(item, file_id, expected)
+        if item["parents"] != [self.folder_id]:
+            raise GoogleAdapterError("Unexpected slip parents")
+        reply = self._request("patch", url, json={}, allow_redirects=False, params=dict(
+            params, addParents=destination.folder_id, removeParents=self.folder_id))
+        if reply.status_code != 200:
+            raise GoogleAdapterError("Check slip location before resuming")
+        return destination._validate_file(reply.json(), file_id, expected)
+
     def _get_existing(self, file_id, transaction_id):
         response = self._request("get",
             f"{self.API}/files/{urllib.parse.quote(file_id, safe='')}",
@@ -385,6 +434,8 @@ class GoogleSheetsAdapter(_GoogleRestAdapter):
                 }},
             ]
         }
+        if transaction.get("company_id"):
+            self._include_project(transaction, requests_body["requests"])
         write_claim.assert_owner(minimum_valid_seconds=self._timeout + 5)
         response = self._request("post",
             f"{self.API}/{self.spreadsheet_id}:batchUpdate",
@@ -406,7 +457,38 @@ class GoogleSheetsAdapter(_GoogleRestAdapter):
         """Return the unique transaction row, failing if absent or duplicated."""
         return self._find_row(str(uuid.UUID(str(transaction_id))), required=True)
 
+    def _include_project(self, transaction, requests):
+        """Create a missing project in the same atomic batch as its first row."""
+        code, label = transaction["project_id"], transaction["project"]
+        if not code or not label or not code.startswith(transaction["company_id"] + "-"):
+            raise IncompatibleSchemaError("Invalid company project")
+        response = self._request("get", f"{self.API}/{self.spreadsheet_id}/values/Projects!A2:D")
+        if response.status_code != 200:
+            raise GoogleAdapterError("Project lookup failed")
+        matches = []
+        for row in _json_response(response, "Projects").get("values", []):
+            if not row:
+                continue
+            if len(row) < 2:
+                raise IncompatibleSchemaError("Invalid project row")
+            if row[0] == code or row[1].casefold() == label.casefold():
+                matches.append(row)
+        if matches:
+            if (len(matches) != 1 or matches[0][:2] != [code, label]
+                    or len(matches[0]) < 4 or matches[0][3] != "active"):
+                raise IncompatibleSchemaError("Project conflict or inactive project")
+            return
+        data = [code, label, "", "active", transaction["ocr_fields"]["date"],
+                transaction["telegram_user_id"], transaction["created_at"]]
+        requests.insert(0, {"appendCells": {
+            "sheetId": self._sheet_id("Projects"), "fields": "userEnteredValue",
+            "rows": [{"values": [self._cell(value) for value in data]}],
+        }})
+
     def _transactions_sheet_id(self):
+        return self._sheet_id("Transactions")
+
+    def _sheet_id(self, title):
         response = self._request("get",
             f"{self.API}/{self.spreadsheet_id}",
             params={"fields": "sheets.properties(sheetId,title)"},
@@ -417,7 +499,7 @@ class GoogleSheetsAdapter(_GoogleRestAdapter):
         matches = [
             sheet.get("properties", {}).get("sheetId")
             for sheet in payload.get("sheets", []) if isinstance(sheet, dict)
-            if sheet.get("properties", {}).get("title") == "Transactions"
+            if sheet.get("properties", {}).get("title") == title
         ]
         if len(matches) != 1 or not isinstance(matches[0], int):
             raise IncompatibleSchemaError("Transactions sheet identity is incompatible")
@@ -464,7 +546,7 @@ class GoogleSheetsAdapter(_GoogleRestAdapter):
             "transaction_id": transaction_id,
             "reference_no": transaction.get("reference_no", ""),
             "date": transaction_date, "payer": fields.get("payer", ""),
-            "payee": fields.get("payee", ""), "project_id": transaction.get("project_id", ""),
+            "payee": fields.get("payee", ""), "project_id": transaction.get("project_id") or "",
             "project": transaction.get("project", ""), "type": transaction.get("transaction_type", ""),
             "category": transaction.get("category", ""), "amount": amount,
             "note": fields.get("note", ""), "confidence": transaction.get("confidence", ""),
@@ -479,7 +561,8 @@ class GoogleSheetsAdapter(_GoogleRestAdapter):
 class ProductionSavePipeline:
     """Restart-safe coordinator over TransactionFlow's durable checkpoints."""
 
-    def __init__(self, flow, drive, sheets, *, sheets_lease_seconds=120):
+    def __init__(self, flow, drive, sheets, *, sheets_lease_seconds=120, expected_company_id=None):
+        self._company = expected_company_id
         self._flow = flow
         self._drive = drive
         self._sheets = sheets
@@ -491,6 +574,8 @@ class ProductionSavePipeline:
         actor = {"platform": platform, "chat_id": chat_id, "telegram_user_id": telegram_user_id}
         while True:
             record = self._flow.get_transaction(transaction_id, **actor)
+            if record.get("company_id") != self._company:
+                raise IncompatibleSchemaError("Wrong company pipeline")
             state = record["current_state"]
             if state == "confirmed":
                 return record
@@ -514,6 +599,8 @@ class ProductionSavePipeline:
                     raise
                 try:
                     current = self._flow.get_transaction(transaction_id, **actor)
+                    if current.get("company_id") != self._company:
+                        raise IncompatibleSchemaError("Wrong company pipeline")
                     row_identity = self._sheets.append_transaction(
                         current, write_claim=claim
                     )

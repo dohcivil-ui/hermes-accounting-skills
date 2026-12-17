@@ -635,6 +635,50 @@ class AccountingSlipBridgeTests(unittest.TestCase):
         fallback.assert_called_once_with(str(local_path))
         self.assertEqual(handed_off[0]["parsed"]["amount"], "1250.50")
 
+    def test_rejected_labeled_amount_does_not_trigger_paid_fallback(self):
+        for text in ("Amount: 1\nAmount: 2", "Amount: 1.234",
+                     "Amount: 7.25\nAmount: unclear"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp) / "staging"
+                local_path = root / "uploads" / "synthetic.jpg"
+                event = types.SimpleNamespace(
+                    source=types.SimpleNamespace(
+                        platform="telegram", chat_id="1001", user_id="2001"
+                    ),
+                    media_urls=[str(local_path)], media_types=["image/jpeg"],
+                    message_id="synthetic-ambiguous-amount",
+                )
+                handed_off = []
+                buttons = self._buttons_with_ingress(
+                    lambda *args, **kwargs: handed_off.append(kwargs["ocr_result"])
+                    or {"transaction": {"transaction_id": "synthetic-id"}}
+                )
+                gateway = types.SimpleNamespace(adapters={
+                    "telegram": types.SimpleNamespace(_bot=types.SimpleNamespace(id="3001"))
+                })
+                api_response = types.SimpleNamespace(
+                    status_code=200,
+                    json=lambda: {"text": text, "parsed": {
+                        "reference_no": "SYNTHETIC-REJECTED-AMOUNT",
+                        "date": "2026-09-18", "payer": "Sender",
+                        "payee": "Receiver", "note": "Synthetic test",
+                    }},
+                )
+                with patch.dict(os.environ, self._staging_environment(root), clear=True), \
+                        patch.dict("sys.modules", {"lekza_accounting_transaction_buttons": buttons}), \
+                        patch.object(self.module, "_materialize_media", return_value=str(local_path)), \
+                        patch.object(self.module.os.path, "exists", return_value=True), \
+                        patch.object(self.module.requests, "post", return_value=api_response) as post, \
+                        patch.object(self.module, "call_akson_amount_extraction", return_value="99") as fallback, \
+                        patch.object(self.module.os, "makedirs"), \
+                        patch("builtins.open", mock_open(read_data=b"synthetic")):
+                    result = self._image_hook()(event, gateway=gateway)
+                self.assertEqual(result, {"action": "skip"})
+                self.assertEqual(len(handed_off), 1)
+                self.assertNotIn("amount", handed_off[0]["parsed"])
+                fallback.assert_not_called()
+                post.assert_called_once()
+
     def test_duplicate_reference_after_ocr_returns_fail_closed_duplicate(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "staging"

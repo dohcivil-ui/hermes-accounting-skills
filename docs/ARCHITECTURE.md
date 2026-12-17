@@ -1,5 +1,91 @@
 # Architecture
 
+## Staging Google grant
+
+The Staging adapter supports one optional owner-only file at
+/data/lekza-staging/state/google-personal.json. It binds the complete
+client and refresh credential to the Staging bot and configured base sheet.
+Production ignores this file. A present but invalid file blocks fallback.
+Keep the original environment unchanged until verification. Check both
+pilot books, Drive parents and private transaction tags before activating
+the file with an atomic rename. Restart the Staging gateway so cached
+clients take the new grant. To roll back, move only the grant out of this
+path and restart Staging. Never copy grants into the workspace or Git.
+
+## Single-company release candidate
+
+The live path is opt-in. It has not been installed by merging or building
+the candidate. Legacy Production without live bindings retains the existing
+controller. A live state directory or LEKZA_LIVE_COMPANY requests company
+routing. Invalid owner, bot, ledger or book bindings stop the operation.
+Keep the live bot private to its one Telegram owner at the gateway too.
+
+Use a separate deployment, database, signing key and viewer for the TSK
+book. Never copy the pilot state or its credentials into Production.
+The live state directory is /data/lekza-live/state. Its company-books.json
+has scope live-v1, bot, owner, owner_check, watch_names and a books mapping
+with only TSK. The watched names identify the other company's bank aliases
+for manual review and do not authorize opening its book. Use a nonempty
+array of names for watch_names. Optional aliases and bank_names must also
+be arrays of valid names. Hold transfers between known accounts even when
+both accounts belong to one company. Reject failed Live identity checks
+before handing commands or text to the general assistant. Set the live
+company and tenant to TSK. Both bot tokens must identify the same bot.
+Use transactions.db and deliveries.db under that directory. Verify the
+intended book, Drive parent, bot identity and ownership against the
+deployment inventory separately before activation.
+
+The publisher reads dashboard-origin.txt beside mini-dashboard-signing.key.
+Install the exact HTTPS origin without a trailing slash before updating
+Staging. The live publisher checks LEKZA_LIVE_DASHBOARD_SHA256 and rejects
+the pilot origin. Build a separate viewer with LEKZA_LIVE_BOT_USERNAME
+and node miniapp/build.mjs <new-output-directory> --live. Bind LIVE_DB
+with the viewer schema, LIVE_BOT_ID, LIVE_VERIFY_KEY and LIVE_OWNER_CHECK.
+The owner digest uses SHA-256 over lekza-live-v1/<bot-id>/<owner-id>.
+Check that external users, the pilot signer and QA requests are rejected.
+Back up the original deployment and verify the rollback tag before cutover.
+Do not restore an older ledger over newly confirmed records.
+
+## Owner-only Staging adjustments
+
+The chat controller previews changes for five minutes. Only the owner can
+confirm a correction. It preserves the original transaction ID, reference,
+amount, date and direction. Each book batches the row, Project_Audit and
+Project_Summary. Cross-book changes mark the original row deleted before
+moving the tagged Drive object and activating its destination row. No Google
+transaction spans both books. SQLite slip_changes fences reporting during
+recovery. Use `/job resume` to reconcile the original ticket after an
+interruption. Never resubmit the receipt. If identity checks fail, reconcile
+the audit, file parent and both books manually before continuing. Keep the
+books exclusive to this writer. Refresh the read-only Mini App after changes.
+
+Company reports, project close, PDF and Dashboard compare confirmed IDs
+in both directions against the owner's SQLite ledger. The company, project,
+date, direction, category and exact satang must match. A discrepancy blocks
+publication and close. The recovery writer checks all other rows while
+verifying the moving row against its original hash and audit ticket.
+Deploy the reader, company routing, job service and exporter together.
+Legacy single-book
+rows without a company or pilot project are outside that comparison. On read
+failure a signed warning updates the status of the last verified snapshot.
+If the publisher cannot reach the viewer, the chat warning and displayed
+snapshot time are the remaining indicators. The QA table is independent.
+
+Daily scheduled text uses the Bangkok cutoff and a persisted chunk list.
+The frozen message and a set of eligible transaction ID hashes are stored
+atomically. A row first visible after a completed snapshot appears in the
+next daily note even if the write started before cutoff. Older messages
+without an ID set use the time-based fallback until the first new snapshot.
+The last fully delivered frozen daily message for that destination defines
+the previous cutoff. Without such a message the fallback is yesterday at
+21:00. Confirmed items from missed dates and subsequent late confirmations
+are listed outside today's totals. A partial send does not advance the cutoff.
+Late rows are a separate note. Older single-book rows without confirmation
+times retain their legacy date behavior. Weekly and monthly totals use slip
+dates. OCR metrics count attempted upload and extraction HTTP calls for a
+successful ingress. Optional LEKZA_OCR_UPLOAD_THB and LEKZA_OCR_EXTRACT_THB
+rates produce an estimate only. Unconfigured pricing stays unknown.
+
 ## Runtime layout
 
 ```text

@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from html import escape
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -315,6 +316,7 @@ def aggregate_report(report_type, period, project_rows, transaction_rows):
             by_id[project_id] = project
         by_name[project_name] = project
 
+    confirmed_ids = set()
     for row in transaction_rows:
         status = row.get("status")
         if not isinstance(status, str) or not status.strip():
@@ -327,6 +329,11 @@ def aggregate_report(report_type, period, project_rows, transaction_rows):
         transaction_date = _transaction_date(row.get("date"))
         if not period.start <= transaction_date <= period.end:
             continue
+        transaction_id = str(row.get("transaction_id") or "").strip()
+        if transaction_id:
+            if transaction_id in confirmed_ids:
+                raise MalformedSheetRowError("Transactions contains a duplicate confirmed ID")
+            confirmed_ids.add(transaction_id)
         transaction_type = row.get("type")
         if transaction_type not in {"income", "expense"}:
             raise MalformedSheetRowError("Confirmed transaction type must be income or expense")
@@ -428,6 +435,55 @@ def render_telegram(report):
         f"  🧾 จำนวนรายการรวม: {report.count}"
     )
     return "\n\n".join(sections)
+
+
+def daily_text(period, projects, rows, previous_day=None, previous_ids=None):
+    """A late posting is disclosed once, outside the next day's dated totals."""
+    cutoff = datetime.combine(period.end, datetime.min.time(), BANGKOK).replace(hour=21)
+    since = previous_day or period.start - timedelta(days=1)
+    previous_cutoff = datetime.combine(since, cutoff.timetz())
+    current, late, seen, visible = [], [], set(), set()
+    for row in rows:
+        if str(row.get("status")).strip() != "confirmed":
+            current.append(row)  # validate unknown states in aggregate_report
+            continue
+        tid = str(row.get("transaction_id") or "").strip()
+        if tid and tid in seen:
+            raise MalformedSheetRowError("Transactions contains a duplicate confirmed ID")
+        seen.add(tid)
+        raw = str(row.get("confirmed_at") or "").strip()
+        if not raw and not row.get("company_id"):
+            current.append(row)  # historical single-book rows
+            continue
+        try:
+            confirmed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if confirmed.tzinfo is None:
+                raise ValueError
+        except ValueError as exc:
+            raise MalformedSheetRowError("Invalid confirmed_at") from exc
+        if confirmed > cutoff:
+            continue
+        day = _transaction_date(row["date"])
+        # Sheets may first expose a row after the scheduled read even though
+        # its confirmed_at was assigned before the write request started.
+        fingerprint = hashlib.sha256(tid.encode()).hexdigest() if tid else None
+        if fingerprint and day <= period.end:
+            visible.add(fingerprint)
+        unseen = (fingerprint not in previous_ids if previous_ids is not None and fingerprint
+                  else confirmed > previous_cutoff or day > since)
+        if day < period.start and unseen:
+            if row["type"] not in ("income", "expense"):
+                raise MalformedSheetRowError("Unknown transaction type")
+            kind = "รับ" if row["type"] == "income" else "จ่าย"
+            late.append(f"{day:%d/%m/%Y} · {row['project']} · {kind} {_money(_amount(row['amount']))} บาท")
+        current.append(row)
+    report = aggregate_report("daily", period, projects, current)
+    text = "ยอด ณ 21:00 น. เวลาไทย\n" + render_telegram(report)
+    if since < period.start - timedelta(days=1):
+        text += f"\nรอบล่าสุดที่ส่งครบ {since:%d/%m/%Y} · ตรวจสอบวันที่ขาดส่งแยกจากยอดวันนี้"
+    if late:
+        text += "\n\nยืนยันย้อนหลัง · แยกจากยอดวันนี้\n" + "\n".join(late)
+    return report, text, visible
 
 
 def chunk_telegram_text(value, *, limit=4096):
@@ -560,7 +616,7 @@ class ReportingSheetsReader:
             decoded.append(dict(zip(schema, padded)))
         return decoded
 
-    def read(self):
+    def _read_book(self):
         # Validate both frozen headers before retrieving any report data.
         for title, schema in (("Transactions", TRANSACTIONS_SCHEMA), ("Projects", PROJECTS_SCHEMA)):
             header = self._get(f"{title}!1:1")
@@ -573,6 +629,26 @@ class ReportingSheetsReader:
             self._get("Projects!A:G"), PROJECTS_SCHEMA, "Projects"
         )
         return projects, transactions
+
+    def read(self):
+        path = Path("/data/lekza-staging/state/company-books.json")
+        live = os.environ.get("LEKZA_RUNTIME_ENV") == "production" and (
+            "LEKZA_LIVE_COMPANY" in os.environ or Path("/data/lekza-live").exists())
+        if live and self.spreadsheet_id != os.environ.get("LEKZA_ACCOUNTING_SPREADSHEET_ID"):
+            raise ReportingError("Unexpected live spreadsheet")
+        if not live and (os.environ.get("LEKZA_RUNTIME_ENV") != "staging"
+                or not (path.exists() or path.with_name("mini-dashboard-signing.key").exists())
+                or self.spreadsheet_id != os.environ.get("LEKZA_ACCOUNTING_SPREADSHEET_ID")):
+            return self._read_book()
+        import importlib.util
+        module = Path(__file__).resolve().parents[4] / "plugins/accounting-slip-bridge/company_pilot.py"
+        spec = importlib.util.spec_from_file_location("report_company_pilot", module)
+        routing = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(routing)
+        settings = routing.config(os.environ)
+        if not settings:
+            raise ReportingError("Staging company configuration unavailable")
+        return routing.read_books(self, settings)
 
 
 class ArtifactBuilder:
@@ -873,6 +949,47 @@ class DeliveryLedger:
                 )"""
             )
 
+    def previous_daily(self, period_key, destination):
+        """Only complete chunk sets advance the watermark for this chat."""
+        with self._connection() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_text'").fetchone():
+                return None
+            for key, frozen in db.execute(
+                    "SELECT day,chunks FROM daily_text WHERE destination=? AND day<? ORDER BY day DESC",
+                    (destination, period_key)):
+                delivered = {r[0] for r in db.execute(
+                    """SELECT chunk_index FROM report_deliveries WHERE report_type='daily'
+                       AND destination=? AND period_key=? AND artifact_type='telegram_text'
+                       AND state='delivered'""", (destination, key))}
+                if delivered and delivered == set(range(len(json.loads(frozen)))):
+                    return date.fromisoformat(key)
+        return None
+
+    def daily_ids(self, previous, destination):
+        if previous is None:
+            return None
+        with self._connection() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_ids'").fetchone():
+                return None
+            row = db.execute("SELECT ids FROM daily_ids WHERE day=? AND destination=?",
+                             (previous.isoformat(), destination)).fetchone()
+            return set(json.loads(row[0])) if row else None
+
+    def freeze_daily(self, period_key, destination, chunks, visible=None):
+        """Keep chunk boundaries stable even if corrections arrive between retries."""
+        with self._connection() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS daily_text (
+                day TEXT, destination TEXT, chunks TEXT, PRIMARY KEY(day, destination))""")
+            inserted = db.execute("INSERT OR IGNORE INTO daily_text VALUES(?,?,?)",
+                                  (period_key, destination, json.dumps(list(chunks), ensure_ascii=False)))
+            if inserted.rowcount == 1 and visible is not None:
+                db.execute("""CREATE TABLE IF NOT EXISTS daily_ids (
+                    day TEXT, destination TEXT, ids TEXT NOT NULL, PRIMARY KEY(day, destination))""")
+                db.execute("INSERT INTO daily_ids VALUES(?,?,?)",
+                           (period_key, destination, json.dumps(sorted(visible))))
+            return json.loads(db.execute("SELECT chunks FROM daily_text WHERE day=? AND destination=?",
+                                         (period_key, destination)).fetchone()[0])
+
     @staticmethod
     def delivery_key(report_type, period_key, destination, artifact_type, chunk_index):
         return "\x1f".join(
@@ -1006,10 +1123,18 @@ class ReportRunner:
     def run(self, report_type, now):
         period = ensure_schedule_due(report_type, now)
         projects, transactions = self._reader.read()
-        report = aggregate_report(report_type, period, projects, transactions)
+        if report_type == "daily":
+            previous = self._ledger.previous_daily(period.key, self._destination)
+            prior_ids = self._ledger.daily_ids(previous, self._destination)
+            report, text, visible = daily_text(period, projects, transactions, previous, prior_ids)
+            chunks = self._ledger.freeze_daily(period.key, self._destination,
+                chunk_telegram_text(text, limit=self._telegram_limit), visible)
+        else:
+            report = aggregate_report(report_type, period, projects, transactions)
+            chunks = chunk_telegram_text(render_telegram(report), limit=self._telegram_limit)
         delivered = 0
         skipped = 0
-        for index, chunk in enumerate(chunk_telegram_text(render_telegram(report), limit=self._telegram_limit)):
+        for index, chunk in enumerate(chunks):
             sent = self._deliver(
                 report, "telegram_text", index,
                 lambda chunk=chunk: self._sender.send_text(self._destination, chunk),

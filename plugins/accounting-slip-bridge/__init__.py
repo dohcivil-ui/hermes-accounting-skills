@@ -7,6 +7,8 @@ import urllib.parse
 import importlib.util
 import tempfile
 import unicodedata
+from contextvars import ContextVar
+from decimal import Decimal
 from datetime import date as calendar_date
 from pathlib import Path
 
@@ -56,15 +58,6 @@ _REFERENCE_TEXT_PATTERNS = (
         r"(?m)(?:รหัสอ้างอิง|หมายเลขอ้างอิง|เลขที่รายการ)\s*[:：#-]?\s*"
         r"([A-Za-z0-9][A-Za-z0-9._/-]{2,127})"
     ),
-)
-_THAI_AMOUNT_LABEL_PATTERN = "|".join(
-    re.escape(unicodedata.normalize("NFKC", label))
-    for label in ("จำนวนเงิน", "ยอดเงิน")
-)
-_AMOUNT_TEXT_PATTERN = re.compile(
-    rf"(?im)(?:\bamount\b|{_THAI_AMOUNT_LABEL_PATTERN})\s*[:：]?\s*"
-    r"(?:THB\s*|฿\s*)?"
-    r"((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?![\w.,])"
 )
 _AKSON_AMOUNT_EXTRACTION_URL = (
     "https://backend.aksonocr.com/api/v1/key-extract"
@@ -186,28 +179,6 @@ def _reference_from_text(ocr_result):
     return None
 
 
-def _amount_from_text(ocr_result):
-    texts = [ocr_result.get("raw_ocr_text"), ocr_result.get("text")]
-    raw_response = ocr_result.get("raw_response")
-    if isinstance(raw_response, dict):
-        texts.extend((raw_response.get("text"), raw_response.get("raw_ocr_text")))
-        pages = raw_response.get("pages")
-        if isinstance(pages, list):
-            texts.extend(
-                page.get("markdown") for page in pages if isinstance(page, dict)
-            )
-    for text in texts:
-        if not isinstance(text, str):
-            continue
-        normalized_text = unicodedata.normalize("NFKC", text)
-        normalized_text = _MARKDOWN_EMPHASIS_OPEN_PATTERN.sub("", normalized_text)
-        normalized_text = _MARKDOWN_EMPHASIS_CLOSE_PATTERN.sub("", normalized_text)
-        match = _AMOUNT_TEXT_PATTERN.search(normalized_text)
-        if match:
-            return match.group(1)
-    return None
-
-
 def _normalize_slip_date(value, *, buddhist_era=False):
     if not isinstance(value, str):
         return None
@@ -228,6 +199,83 @@ def _normalize_slip_date(value, *, buddhist_era=False):
         return None
 
 
+_THAI_MONTHS = {name: i for i, names in enumerate((
+    "มค มกราคม", "กพ กุมภาพันธ์", "มีค มีนาคม", "เมย เมษายน",
+    "พค พฤษภาคม", "มิย มิถุนายน", "กค กรกฎาคม", "สค สิงหาคม",
+    "กย กันยายน", "ตค ตุลาคม", "พย พฤศจิกายน", "ธค ธันวาคม",
+), 1) for name in names.split()}
+_SLIP_DATE_LABEL = re.compile(
+    r"^(?:วันที่(?:ทำรายการ|โอนเงิน|โอน|และเวลา|/เวลา)?|วัน/?เวลา(?:ทำรายการ)?|"
+    r"(?:transaction )?date)(?:\s*[:|]\s*|\s+|$)", re.I)
+
+
+def _pilot_slip_date(value):
+    """Parse one complete bank date, never substituting the upload date."""
+    if not isinstance(value, str):
+        return None
+    value = unicodedata.normalize("NFKC", value).strip()
+    value = re.sub(r"(?:\s*[-–,|]\s*|\s+|T)(?:เวลา\s*)?\d{1,2}:\d{2}(?::\d{2})?\s*(?:น\.?|นาฬิกา|GMT\+7)?$",
+                   "", value).strip()
+    iso = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", value)
+    numeric = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})", value)
+    thai = re.fullmatch(r"(\d{1,2})\s*([ก-๎. ]{2,20}?)\s*(พ\.?ศ\.?|ค\.?ศ\.?)?\s*(\d{4})", value)
+    if iso:
+        year, month, day = map(int, iso.groups())
+    elif numeric:
+        day, month, year = map(int, numeric.groups())
+    elif thai:
+        day, label, era, year = thai.groups()
+        day, year = int(day), int(year)
+        month = _THAI_MONTHS.get(re.sub(r"[. ]", "", label), 0)
+        if era and era.startswith("พ") != (year >= 2543):
+            return None
+    else:
+        return None
+    if 2543 <= year <= 2642:
+        year -= 543
+    if 2000 <= year <= 2099:
+        try:
+            return calendar_date(year, month, day).isoformat()
+        except ValueError:
+            pass
+    return None
+
+
+def _pilot_date_evidence(result, mappings):
+    values = [m["date"] for m in [result] + mappings if m.get("date")]
+    for source in [result] + mappings:
+        texts = [source.get("text"), source.get("raw_ocr_text")]
+        pages = source.get("pages")
+        if isinstance(pages, list):
+            texts.extend(p.get("markdown") for p in pages if isinstance(p, dict))
+        for text in texts:
+            if not isinstance(text, str):
+                continue
+            pending_label = False
+            for line in text.splitlines():
+                clean = unicodedata.normalize("NFKC", line).replace("ํา", "ำ").replace("*", "").strip(" \t#|•")
+                if not clean:
+                    continue
+                value, labeled = _SLIP_DATE_LABEL.subn("", clean)
+                if labeled or pending_label:
+                    if value:
+                        values.append(value)
+                elif re.search(r"\d{1,2}:\d{2}", value) or re.match(r"^\d{1,2}\s*[ก-ฮ]", value):
+                    stamp = re.sub(r"^(?:โอนเงินสำเร็จ|ทำรายการสำเร็จ)\s+", "", value)
+                    if _pilot_slip_date(stamp):
+                        values.append(stamp)
+                pending_label = labeled and not value
+    dates = {_pilot_slip_date(v) for v in values}
+    if len(dates) == 1 and None not in dates:
+        return dates.pop(), False
+    return None, bool(dates)
+
+
+def _company_dates():
+    return os.environ.get("LEKZA_RUNTIME_ENV") == "staging" or (
+        os.environ.get("LEKZA_RUNTIME_ENV") == "production" and os.environ.get("LEKZA_LIVE_COMPANY") == "TSK")
+
+
 def _structured_date(ocr_result):
     mappings = []
     parsed = ocr_result.get("parsed")
@@ -242,6 +290,8 @@ def _structured_date(ocr_result):
         ):
             if isinstance(candidate, dict):
                 mappings.append(candidate)
+    if _company_dates():
+        return _pilot_date_evidence(ocr_result, mappings)
     dates = {
         normalized
         for mapping in mappings
@@ -266,6 +316,101 @@ def _normalized_party_note_text(value):
     if not isinstance(value, str):
         return ""
     return " ".join(value.split())
+
+
+def _add_labeled_text_fields(parsed, ocr_result):
+    """Fill labeled fields without I/O and flag rejected fields for manual review."""
+    from datetime import date
+    from decimal import Decimal, InvalidOperation
+
+    labels = {
+        "amount": ("Transfer amount", "Amount", "จำนวนเงิน", "ยอดเงิน"),
+        "date": ("Date", "วันที่"),
+        "payer": ("Payer", "ผู้โอน", "ผู้จ่ายเงิน"),
+        "payee": ("Payee", "ผู้รับเงิน", "ผู้รับ"),
+    }
+    texts = [ocr_result.get("raw_ocr_text"), ocr_result.get("text")]
+    raw = ocr_result.get("raw_response")
+    mappings = [ocr_result, ocr_result.get("parsed")]
+    if isinstance(raw, dict):
+        mappings.extend((raw, raw.get("parsed"), raw.get("data")))
+        texts.extend((raw.get("text"), raw.get("raw_ocr_text")))
+        pages = raw.get("pages")
+        if isinstance(pages, list):
+            texts.extend(p.get("markdown") for p in pages if isinstance(p, dict))
+    all_labels = {unicodedata.normalize("NFKC", label).casefold()
+                  for group in labels.values() for label in group}
+    all_labels.update(("time", "reference", "purpose", "เวลา", "หมายเลขอ้างอิง"))
+    label_start = re.compile(
+        r"^(?:" + "|".join(re.escape(label) for label in sorted(all_labels))
+        + r")(?=\s|[:：]|$)", re.IGNORECASE,
+    )
+    rejected = set()
+    for field, aliases in labels.items():
+        # Never overwrite structured values, including invalid/ambiguous values.
+        if any(isinstance(m, dict) and m.get(field) not in (None, "")
+               for m in [parsed] + mappings):
+            continue
+        values = set()
+        pattern = re.compile(
+            r"^(?:" + "|".join(re.escape(unicodedata.normalize("NFKC", x))
+                               for x in aliases) + r")(?:\s*[:：]\s*|\s+|$)(.*)$",
+            re.IGNORECASE,
+        )
+        for text in texts:
+            if not isinstance(text, str):
+                continue
+            text = unicodedata.normalize("NFKC", text)
+            text = _MARKDOWN_EMPHASIS_OPEN_PATTERN.sub("", text)
+            text = _MARKDOWN_EMPHASIS_CLOSE_PATTERN.sub("", text)
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            for index, line in enumerate(lines):
+                match = pattern.fullmatch(line)
+                if not match:
+                    continue
+                value = match.group(1).strip()
+                if not value and index + 1 < len(lines):
+                    value = lines[index + 1]
+                    if label_start.match(value):
+                        value = ""
+                if not value or value.rstrip(":：").casefold() in all_labels:
+                    values.add(None)
+                    continue
+                if field == "amount":
+                    amount = re.fullmatch(
+                        r"(?:THB\s*|฿\s*)?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)(?:\s*(?:THB|บาท))?",
+                        value, re.IGNORECASE,
+                    )
+                    if not amount:
+                        values.add(None)
+                        continue
+                    try:
+                        value = Decimal(amount.group(1).replace(",", ""))
+                    except InvalidOperation:
+                        values.add(None)
+                        continue
+                    if value <= 0:
+                        values.add(None)
+                        continue
+                elif field == "date":
+                    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+                        values.add(None)
+                        continue
+                    try:
+                        value = date.fromisoformat(value).isoformat()
+                    except ValueError:
+                        values.add(None)
+                        continue
+                elif len(value) > 160 or any(c in value for c in "|:："):
+                    values.add(None)
+                    continue
+                values.add(value)
+        if len(values) == 1 and None not in values:
+            value = values.pop()
+            parsed[field] = str(value) if field == "amount" else value
+        elif values:
+            rejected.add(field)
+    return rejected
 
 
 def _normalize_ocr_result_for_handoff(ocr_result):
@@ -303,8 +448,6 @@ def _normalize_ocr_result_for_handoff(ocr_result):
             if isinstance(candidate, dict) and candidate.get("amount") is not None:
                 amount = candidate["amount"]
                 break
-    if amount is None:
-        amount = _amount_from_text(ocr_result)
     if amount is not None:
         parsed["amount"] = amount
     party_note_mappings = [parsed, ocr_result]
@@ -325,10 +468,16 @@ def _normalize_ocr_result_for_handoff(ocr_result):
             parsed[field] = normalized_text
         else:
             parsed.pop(field, None)
-    normalized_date, _ = _structured_date(ocr_result)
+    normalized_date, ambiguous = _structured_date(ocr_result)
     parsed.pop("date", None)
     if normalized_date is not None:
         parsed["date"] = normalized_date
+    rejected = _add_labeled_text_fields(parsed, ocr_result)
+    if ambiguous and _company_dates():
+        parsed.pop("date", None)
+        rejected.add("date")
+    if rejected:
+        normalized["manual_ocr_fields"] = sorted(rejected)
     normalized["parsed"] = parsed
     return normalized
 
@@ -358,6 +507,14 @@ def _telegram_bot_id(gateway):
 def _authorize_runtime_actor(source, gateway):
     guard = _staging_guard()
     mode = guard.validate_runtime_environment()
+    if mode == "production" and ("LEKZA_LIVE_COMPANY" in os.environ or Path("/data/lekza-live").exists()):
+        spec = importlib.util.spec_from_file_location("lekza_live", Path(__file__).with_name("company_pilot.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        live = module.live_config(os.environ)
+        if (_telegram_bot_id(gateway) != live["bot"] or str(source.chat_id) != live["owner"]
+                or str(source.user_id) != live["owner"]):
+            raise PermissionError("Private owner chat required")
     if mode == "staging":
         guard.validate_staging_ocr_actor(
             _telegram_bot_id(gateway),
@@ -479,6 +636,24 @@ def _materialize_media(image_path_or_url):
     return local_path
 
 
+_meter = ContextVar("lekza_ocr_calls", default=None)
+
+
+def _akson_post(url, **kwargs):
+    calls = _meter.get()
+    if calls is not None:
+        calls.append("upload" if url.endswith("/upload") else "extract")
+    return requests.post(url, **kwargs)
+
+
+def _usage(calls):
+    rates = [os.getenv("LEKZA_OCR_"+kind.upper()+"_THB") or "" for kind in calls]
+    price = None
+    if rates and all(re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6})?", rate) for rate in rates):
+        price = str(sum(map(Decimal, rates)))
+    return {"calls": len(calls), "estimated_thb": price}
+
+
 def call_akson_amount_extraction(image_path):
     """Return only the requested amount scalar, or None on any failure."""
     api_key = os.getenv("AKSONOCR_API_KEY")
@@ -489,7 +664,7 @@ def call_akson_amount_extraction(image_path):
     try:
         filename = os.path.basename(target_path) or "slip.jpg"
         with open(target_path, "rb") as stream:
-            response = requests.post(
+            response = _akson_post(
                 _AKSON_AMOUNT_EXTRACTION_URL,
                 headers={"X-API-Key": api_key},
                 files={"file": (filename, stream, "image/jpeg")},
@@ -528,7 +703,7 @@ def call_akson_date_extraction(image_path):
     try:
         filename = os.path.basename(target_path) or "slip.jpg"
         with open(target_path, "rb") as stream:
-            response = requests.post(
+            response = _akson_post(
                 _AKSON_AMOUNT_EXTRACTION_URL,
                 headers={"X-API-Key": api_key},
                 files={"file": (filename, stream, "image/jpeg")},
@@ -573,7 +748,7 @@ def call_akson_party_note_extraction(image_path, fields):
     try:
         filename = os.path.basename(target_path) or "slip.jpg"
         with open(target_path, "rb") as stream:
-            response = requests.post(
+            response = _akson_post(
                 _AKSON_AMOUNT_EXTRACTION_URL,
                 headers={"X-API-Key": api_key},
                 files={"file": (filename, stream, "image/jpeg")},
@@ -613,7 +788,8 @@ def _add_extracted_party_note(ocr_result, image_path):
     parsed = ocr_result["parsed"]
     missing_fields = tuple(
         field for field in _AKSON_PARTY_NOTE_FIELD_NAMES
-        if not _normalized_party_note_text(parsed.get(field))
+        if field not in ocr_result.get("manual_ocr_fields", ())
+        and not _normalized_party_note_text(parsed.get(field))
     )
     if not missing_fields:
         return
@@ -633,15 +809,17 @@ def _add_extracted_party_note(ocr_result, image_path):
 
 def _add_extracted_date(ocr_result, image_path, *, ambiguous=False):
     parsed = ocr_result["parsed"]
-    if parsed.get("date") is not None or ambiguous:
+    if (parsed.get("date") is not None or ambiguous
+            or "date" in ocr_result.get("manual_ocr_fields", ())):
         return
     try:
         extracted_date = call_akson_date_extraction(image_path)
     except Exception:
         extracted_date = None
-    normalized_date = _normalize_slip_date(
-        extracted_date, buddhist_era=True
-    )
+    if _company_dates():
+        normalized_date = _pilot_slip_date(extracted_date)
+    else:
+        normalized_date = _normalize_slip_date(extracted_date, buddhist_era=True)
     if normalized_date is not None:
         parsed["date"] = normalized_date
 
@@ -694,7 +872,7 @@ def call_akson_ocr(image_path_or_url):
                 "model": "AksonOCR-preview",
                 "tokenConfidence": "true"
             }
-            response = requests.post(url, headers=headers, files=files, data=data)
+            response = _akson_post(url, headers=headers, files=files, data=data)
     except Exception as e:
         if temp_downloaded and os.path.exists(temp_downloaded):
             try:
@@ -884,7 +1062,8 @@ def register(ctx):
                 _, date_ambiguous = _structured_date(result)
                 normalized = _normalize_ocr_result_for_handoff(result)
                 parsed = normalized["parsed"]
-                if parsed.get("amount") is None:
+                if (parsed.get("amount") is None
+                        and "amount" not in normalized.get("manual_ocr_fields", ())):
                     try:
                         extracted_amount = call_akson_amount_extraction(target_path)
                     except Exception:
@@ -899,6 +1078,7 @@ def register(ctx):
                     _add_extracted_date(normalized, target_path)
                 date_extraction_attempted = True
                 normalized["akson_called"] = True
+                normalized["ocr_meter"] = _usage(_meter.get())
                 return normalized
 
             if ingress_enabled:
@@ -955,6 +1135,7 @@ def register(ctx):
                     return _duplicate_ingress_response(ingress_outcome)
                 if ocr_reader_called:
                     _add_extracted_party_note(ocr_res, target_path)
+                    ocr_res["ocr_meter"] = _usage(_meter.get())
                     telegram_buttons.persist_ocr_ingress_result(
                         ingress_outcome
                     )
@@ -998,7 +1179,9 @@ def register(ctx):
                         ocr_res
                     )
                     parsed_fields = normalized_ocr_res["parsed"]
-                    if ingress_outcome is None and parsed_fields.get("amount") is None:
+                    if (ingress_outcome is None
+                            and parsed_fields.get("amount") is None
+                            and "amount" not in normalized_ocr_res.get("manual_ocr_fields", ())):
                         try:
                             extracted_amount = call_akson_amount_extraction(
                                 target_path
@@ -1075,15 +1258,16 @@ def register(ctx):
 - raw_ocr_text: {raw_text}
 - parsed fields: {json.dumps(parsed_fields, ensure_ascii=False)}
 - usage: {json.dumps(usage, ensure_ascii=False)}
-- status: waiting_for_confirm
+- status: handoff_failed
 - transaction_id: {transaction_id or "unavailable"}
 - telegram_buttons: {"scheduled" if transaction_id else "unavailable"}
 
 คำสั่งระบบสำหรับ Agent:
 1. ห้ามใช้ Vision อ่านสลิปซ้ำ ให้สรุปรายการจากผล AksonOCR ด้านบนเท่านั้น
-2. แสดงรายละเอียดรายการและยอดเงินให้ผู้ใช้ตรวจสอบ
-3. ต้องถามผู้ใช้ให้กด Confirm หรือยืนยันก่อนดำเนินการใดๆ
-4. ห้ามเขียนหรือบันทึกข้อมูลลง Google Drive หรือ Google Sheets จนกว่าจะได้รับการยืนยัน (Confirm) จากผู้ใช้ที่ถูกต้อง
+2. แจ้งว่าส่งต่อเข้า durable transaction flow ไม่สำเร็จ และยังยืนยันสถานะบันทึกไม่ได้ ต้องตรวจรายการเดิมก่อนดำเนินการต่อ
+3. ห้ามเปิด wizard เรียก clarify ขอ Confirm หรือถือว่าข้อความยืนยันเป็นสิทธิ์บันทึกแทน durable callback
+4. ห้ามเขียน Google Drive / Google Sheets สร้าง master data หรือแก้ pending state เอง
+5. ห้ามสั่งส่งสลิปซ้ำหรือเรียก OCR ซ้ำ และห้ามอ้างว่ารายการยังไม่ถูกสร้าง
 """
                 return {
                     "action": "rewrite",
@@ -1117,4 +1301,11 @@ def register(ctx):
 
         return None
 
-    ctx.register_hook("pre_gateway_dispatch", pre_gateway_dispatch_hook)
+    def measured(*args, **kwargs):
+        token = _meter.set([])
+        try:
+            return pre_gateway_dispatch_hook(*args, **kwargs)
+        finally:
+            _meter.reset(token)
+
+    ctx.register_hook("pre_gateway_dispatch", measured)

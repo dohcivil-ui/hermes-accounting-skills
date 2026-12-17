@@ -35,6 +35,14 @@ class DuplicateSlipIngressTests(unittest.TestCase):
         self.ledger = self.module.OcrIngressLedger(self.db_path, lease_seconds=5)
         self.calls = 0
 
+    def test_ingress_only_persists_known_manual_field_names(self):
+        clean = self.module._sanitized_ocr_result(
+            {"manual_ocr_fields": ["payee", "date", "synthetic text", "date"]},
+            "synthetic", None,
+        )
+        self.assertEqual(clean["manual_ocr_fields"], ["date", "payee"])
+        self.assertEqual(self.module._sanitized_ocr_result(clean, "synthetic", None), clean)
+
     def tearDown(self):
         self.ledger.close()
         self.temp.cleanup()
@@ -66,6 +74,23 @@ class DuplicateSlipIngressTests(unittest.TestCase):
             source_image_path=self.image, ocr_reader=self.read_ocr,
         )
         self.assertEqual((self.calls, replay.status), (1, "duplicate"))
+
+    def test_meter_counts_http_calls_and_no_unconfigured_cost(self):
+        from unittest.mock import patch
+        bridge = load_module("lekza_ocr_meter", INGRESS_PATH.with_name("__init__.py"))
+        with patch.dict("os.environ", {}, clear=True), patch.object(bridge.requests,"post"):
+            calls = []
+            token = bridge._meter.set(calls)
+            try:
+                bridge._akson_post("mock/upload")
+                bridge._akson_post("mock/extract")
+            finally:
+                bridge._meter.reset(token)
+            self.assertEqual(bridge._usage(calls),dict(calls=2,estimated_thb=None))
+            with patch.dict("os.environ",dict(LEKZA_OCR_UPLOAD_THB="0.13",LEKZA_OCR_EXTRACT_THB="0.02")):
+                result = dict(ocr_meter=bridge._usage(calls))
+                clean = self.module._sanitized_ocr_result(result,"synthetic",None)
+                self.assertEqual(clean["ocr_meter"],dict(calls=2,estimated_thb="0.15"))
 
     def test_new_message_with_identical_bytes_calls_ocr_once(self):
         first = self.ledger.obtain(

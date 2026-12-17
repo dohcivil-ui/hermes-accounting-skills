@@ -141,6 +141,33 @@ class TelegramTransactionWiringTests(unittest.TestCase):
         prompt = self.click(prompt, "expense")["prompt"]
         return self.click(prompt, "materials")["prompt"]
 
+    def test_review_shows_durable_values_without_saving(self):
+        prompt = self.advance_to_review()
+        before = self.flow.get_transaction(self.record["transaction_id"], **self.actor)
+        for expected in ("PHASE-C-001", "1250.5 บาท", "2026-08-30", "Project A",
+                         "ประเภท: รายจ่าย", "หมวด: ค่าวัสดุ",
+                         "ผู้โอน: ไม่ระบุ", "ผู้รับเงิน: ไม่ระบุ", "หมายเหตุ: ไม่ระบุ"):
+            self.assertIn(expected, prompt["text"])
+        self.assertEqual(self.pipeline.calls, 0)
+        self.assertEqual(before["current_state"], "waiting_review")
+        self.controller.render(self.record["transaction_id"], **self.actor)
+        self.assertEqual(before, self.flow.get_transaction(
+            self.record["transaction_id"], **self.actor))
+        self.assertEqual([self.wiring.decode_callback(b["callback_data"]).action
+                          for b in prompt["buttons"]], ["confirm", "back", "cancel"])
+
+    def test_review_preserves_parties_custom_category_and_duplicate_warning(self):
+        self.advance_to_review()
+        record = self.flow.get_transaction(self.record["transaction_id"], **self.actor)
+        record["ocr_fields"].update(payer="Test Sender", payee="Test Receiver",
+                                    note="Demo\n  note")
+        record["category"] = "Custom category"
+        record["duplicate_candidate_transaction_id"] = "synthetic-candidate"
+        text = self.controller._prompt_text(record)
+        for expected in ("ผู้โอน: Test Sender", "ผู้รับเงิน: Test Receiver",
+                         "หมายเหตุ: Demo note", "หมวด: Custom category", "พบรายการเดิมที่คล้ายกัน"):
+            self.assertIn(expected, text)
+
     def make_failed_missing_amount(self):
         review = self.advance_to_review()
         intent = self.flow.confirm(
@@ -1092,6 +1119,159 @@ class TelegramTransactionWiringTests(unittest.TestCase):
         self.assertEqual(len(lekza_query.edits), 1)
         durable = self.flow.get_transaction(self.record["transaction_id"], **self.actor)
         self.assertEqual(durable["current_state"], "cancelled")
+
+    def test_live_denial_never_delegates_and_recovery_keeps_buttons(self):
+        from unittest.mock import AsyncMock
+        plugin = load_module("live_gates", PLUGIN_PATH)
+        delegated = []
+        class Adapter:
+            async def _handle_callback_query(self, update, context):
+                delegated.append("callback")
+
+            async def _handle_text_message(self, update, context):
+                delegated.append("text")
+
+            async def _handle_command(self, update, context):
+                delegated.append("command")
+
+        user = types.SimpleNamespace(id=42)
+        message = types.SimpleNamespace(chat_id=42,from_user=user,message_id=2,reply_text=AsyncMock())
+        query = types.SimpleNamespace(message=message,from_user=user,answer=AsyncMock(),edit_message_text=AsyncMock())
+        update = types.SimpleNamespace(message=message,callback_query=query)
+        with patch.dict(sys.modules, {"live_adapter":types.SimpleNamespace(TelegramAdapter=Adapter)}), \
+             patch.dict(os.environ, {"LEKZA_RUNTIME_ENV":"production","LEKZA_LIVE_COMPANY":"TSK"}, clear=True), \
+             patch.object(plugin, "_validate_staging_actor") as validate, \
+             patch.object(plugin, "_load_runtime_module") as pilot, \
+             patch.object(plugin, "_controller_from_environment") as controller:
+            pilot.return_value.config.return_value = {"owner":"42"}
+            self.assertTrue(plugin._patch_module("live_adapter"))
+            adapter = Adapter()
+            for problem in (PermissionError(),ValueError()):
+                validate.side_effect = problem
+                for message.text in ("/menu","/start","/help"):
+                    asyncio.run(adapter._handle_command(update,None))
+                message.text = "ordinary message"
+                asyncio.run(adapter._handle_text_message(update,None))
+                query.data = "other:command"
+                asyncio.run(adapter._handle_callback_query(update,None))
+            controller.assert_not_called()
+            self.assertEqual(delegated,[])
+            validate.side_effect = None
+            controller.return_value.handle_manual_message.return_value = None
+            asyncio.run(adapter._handle_text_message(update,None))
+            self.assertEqual(delegated,["text"])
+            controller.return_value.handle_callback.return_value = dict(
+                ok=False,error_code="correction_pending",message="ใช้ /job resume แล้วกดปุ่มเดิม")
+            for action in ("cf","rt"):
+                query.data = "lk:test:1:"+action
+                asyncio.run(adapter._handle_callback_query(update,None))
+            self.assertEqual(message.reply_text.await_count,2)
+            self.assertIn("/job resume",message.reply_text.await_args.args[0])
+            query.edit_message_text.assert_not_called()
+
+    def test_staging_menu_bypasses_slip_text_and_is_private(self):
+        from unittest.mock import AsyncMock, Mock
+        plugin = load_module("menu_wiring", PLUGIN_PATH)
+        class Adapter:
+            async def _handle_callback_query(self, update, context):
+                pass
+
+            async def _handle_text_message(self, update, context):
+                raise AssertionError("shortcut reached agent")
+
+            async def _handle_command(self, update, context):
+                return "delegated"
+
+        fake = types.SimpleNamespace(TelegramAdapter=Adapter)
+        keyboard = Mock()
+        message = types.SimpleNamespace(chat_id=42, from_user=types.SimpleNamespace(id=42),
+                                        message_id=77, reply_text=AsyncMock())
+        update = types.SimpleNamespace(message=message)
+        def send(label):
+            message.text = label
+            asyncio.run(Adapter()._handle_text_message(update, None))
+
+        with patch.dict(sys.modules, {"menu_adapter":fake,
+                                      "telegram":types.SimpleNamespace(ReplyKeyboardMarkup=keyboard)}), \
+             patch.dict(os.environ, {"LEKZA_RUNTIME_ENV":"staging"}, clear=True), \
+             patch.object(plugin, "_validate_staging_actor"), \
+             patch.object(plugin, "_load_runtime_module") as pilot, \
+             patch.object(plugin, "_controller_from_environment") as controller, \
+             patch.object(plugin, "_validate_report_actor"), \
+             patch.object(plugin, "_run_manual_pdf_report") as pdf, \
+             patch.object(plugin, "_menu_summary", return_value=["test"]) as summary:
+            pilot.return_value.config.return_value = {"owner":"42"}
+            self.assertTrue(plugin._patch_module("menu_adapter"))
+            def command(text):
+                message.text = text
+                return asyncio.run(Adapter()._handle_command(update, None))
+            command("/start")
+            message.reply_text.assert_awaited_once()
+            self.assertTrue(keyboard.call_args.kwargs["is_persistent"])
+            self.assertFalse(keyboard.call_args.kwargs["one_time_keyboard"])
+            self.assertEqual(command("/start link"), "delegated")
+            with patch.dict(os.environ, {"LEKZA_RUNTIME_ENV":"production"}):
+                self.assertEqual(command("/start"), "delegated")
+            message.reply_text.reset_mock()
+            send("เมนู")
+            menu = keyboard.call_args.args[0]
+            self.assertEqual([2, 2, 2], list(map(len, menu)))
+            self.assertTrue(keyboard.call_args.kwargs["is_persistent"])
+            for row in menu:
+                for label in row:
+                    send(label)
+            pdf.assert_called_once_with("42", None, "77")
+            self.assertEqual(summary.call_count, 4)
+            self.assertEqual(message.reply_text.await_count, 6)
+            message.chat_id = -42
+            self.assertEqual(command("/start"), "delegated")
+            send("เมนู")
+            send(menu[2][1])
+            message.chat_id = message.from_user.id = 43
+            send(menu[1][0])
+            self.assertEqual(message.reply_text.await_count, 6)
+            self.assertEqual(summary.call_count, 4)
+            self.assertEqual(pdf.call_count, 1)
+            controller.assert_not_called()
+            command("/job list")
+            controller.assert_not_called()
+            message.chat_id = message.from_user.id = 42
+            service = controller.return_value.job_service
+            service.command.return_value = {"text": "Project A"}
+            command("/job create PILOT-01 Site A")
+            service.command.assert_called_once_with("/job create PILOT-01 Site A", "42")
+            service.confirm.return_value = "confirmed"
+            callback = types.SimpleNamespace(data="job:yes:synthetic", message=message,
+                from_user=message.from_user, answer=AsyncMock(), edit_message_text=AsyncMock())
+            asyncio.run(Adapter()._handle_callback_query(types.SimpleNamespace(callback_query=callback), None))
+            service.confirm.assert_called_once_with("job:yes:synthetic", "42")
+            callback.edit_message_text.assert_awaited_once()
+
+    def test_staging_menu_reads_confirmed_current_month_across_books(self):
+        from datetime import datetime, timezone
+        plugin = load_module("menu_summary", PLUGIN_PATH)
+        scripts = plugin._reporting_scripts_path()
+        query = plugin._load_runtime_module("lekza_menu_queries",
+            scripts.parents[1] / "conversational-accounting-agent/scripts/query_accounting.py")
+        projects = [dict(project_id=code, project_name=code+" A", company_id=code)
+                    for code in ("PILOT-01","PILOT-02")]
+        rows = [dict(project_id=p["project_id"], project=p["project_name"], type=kind,
+                     transaction_id=kind, amount=value, status="confirmed", date="2026-12-01")
+                for p, kind, value in zip(projects, ["income","expense"], ["100.50","20.25"])]
+        rows.extend([dict(rows[0], status="deleted", amount="999"),
+                     dict(rows[1], date="2026-11-30", amount="888")])
+        now = datetime(2026,11,30,18,tzinfo=timezone.utc)
+        with patch.object(query, "build_reader") as reader:
+            reader.return_value.read.return_value = (projects, rows)
+            for action, expected in [("income","100.50"),("expense","20.25"),
+                                     ("projects","80.25"),("recent","PILOT-02")]:
+                result = "".join(plugin._menu_summary(action, now))
+                self.assertIn(expected, result)
+                self.assertNotIn("999", result)
+                self.assertNotIn("888", result)
+            reader.return_value.read.return_value = (projects[:1], rows)
+            with self.assertRaises(ValueError):
+                plugin._menu_summary("projects", now)
 
     def test_runtime_patch_routes_english_and_thai_manual_pdf_commands(self):
         original_calls = []
@@ -2065,6 +2245,27 @@ class TelegramTransactionWiringTests(unittest.TestCase):
         self.assertNotIn("date", after["ocr_fields"])
         self.assertEqual(before, after)
         self.assertIsNone(self.flow.get_pending_manual_input(**self.actor))
+
+    def test_natural_accounting_question_delegates_without_transaction_mutation(self):
+        record = self.flow.begin(
+            tenant_id="tenant-test", platform="telegram", chat_id="1001",
+            thread_id=None, session_id="conv-natural-query", telegram_user_id="2002",
+            source_image_path=self.slip,
+            ocr_result={"parsed": {
+                "reference_no": "CONV-NATURAL-QUERY",
+                "amount": None,
+                "date": "2026-09-07",
+            }},
+        )
+        before = self.flow.get_transaction(record["transaction_id"], **self.actor)
+
+        result = self.controller.handle_manual_message(
+            "วันนี้จ่ายเท่าไหร่", **self.actor
+        )
+
+        self.assertIsNone(result)
+        after = self.flow.get_transaction(record["transaction_id"], **self.actor)
+        self.assertEqual(before, after)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,589 @@
+"""Opt-in, single-owner routing. No external writes before confirmation."""
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import sqlite3
+import threading
+import unicodedata
+
+ROOT = Path("/data/lekza-staging")
+CONFIG = ROOT / "state/company-books.json"
+LIVE_ROOT = Path("/data/lekza-live")
+GENERAL = "ส่วนกลาง"
+EXPENSE = {"materials": ("ค่าวัสดุ", "วัสดุก่อสร้าง"), "labor": ("ค่าแรง",),
+           "transport": ("ค่าขนส่ง",), "contractor": ("ค่าผู้รับเหมา", "ค่าจ้างเหมา"),
+           "ทำบุญ/บริจาค": ("ร่วมบุญ", "ทำบุญ", "บริจาค", "ถวายปัจจัย")}
+INCOME = {"installment": ("รับเงินงวด", "รับงวดงาน", "รับค่างวด"),
+          "advance_refund": ("รับเงินคืน", "เงินทดรอง")}
+SAVE_LOCK = threading.Lock()
+
+
+def check(ok):
+    if not ok:
+        raise ValueError("ตรวจสอบบริษัทและโครงการอีกครั้ง")
+
+
+def normalize(value):
+    return " ".join(unicodedata.normalize("NFC", str(value or "")).casefold().split())
+
+
+def name(value):
+    result = " ".join(value.split())
+    check(1 <= len(result) <= 60 and result[0] not in "=+-@/" and
+          not any(unicodedata.category(c).startswith("C") or c in "|•" for c in result))
+    return result
+
+
+def project_id(company, project):
+    return company + "-" + hashlib.sha256(normalize(project).encode()).hexdigest()[:16]
+
+
+def validate_names(settings, *, live=False):
+    watched = settings.get("watch_names", [])
+    check(not live or watched)
+    groups = [watched]
+    for book in settings["books"].values():
+        groups.extend(([book["name"]], book.get("aliases", []), book.get("bank_names", [])))
+    for group in groups:
+        check(isinstance(group, list) and all(isinstance(s, str) and party_key(s) for s in group))
+
+
+def live_config(env):
+    """Dedicated owner, fresh state and one writable company. No pilot defaults."""
+    check(env["LEKZA_RUNTIME_ENV"] == "production" and env["LEKZA_LIVE_COMPANY"] == "TSK")
+    path = LIVE_ROOT / "state/company-books.json"
+    check(path.resolve(strict=True) == path)
+    data = json.loads(path.read_text(encoding="utf8"))
+    check(data["scope"] == "live-v1" and set(data["books"]) == {"TSK"})
+    book = data["books"]["TSK"]
+    check(data["owner"].isdecimal() and data["owner"] == env["LEKZA_REPORT_TELEGRAM_CHAT_ID"]
+          == env["LEKZA_REPORT_TELEGRAM_USER_IDS"] == env["TELEGRAM_ALLOWED_USERS"])
+    check(data["bot"].isdecimal() and data["bot"] == env["TELEGRAM_BOT_TOKEN"].split(":")[0]
+          and env["TELEGRAM_BOT_TOKEN"] == env["LEKZA_REPORT_TELEGRAM_BOT_TOKEN"])
+    check(not env.get("LEKZA_REPORT_TELEGRAM_THREAD_ID") and env["LEKZA_TENANT_ID"] == "TSK")
+    check(book["sheet"] == env["LEKZA_ACCOUNTING_SPREADSHEET_ID"] and book["sheet"])
+    check(book["folder"] == env["LEKZA_SLIP_FOLDER_ID"] and book["folder"])
+    validate_names(data, live=True)
+    for key, filename in (("LEKZA_TRANSACTION_STATE_DB", "transactions.db"),
+                          ("LEKZA_REPORT_LEDGER_DB", "deliveries.db")):
+        db = LIVE_ROOT / "state" / filename
+        check(Path(env[key]) == db and db.resolve() == db)
+    digest = hashlib.sha256(("lekza-live-v1/" + data["bot"] + "/" + data["owner"]).encode())
+    check(data["owner_check"] == digest.hexdigest())
+    return data
+
+
+def config(env):
+    if env.get("LEKZA_RUNTIME_ENV") == "production" and ("LEKZA_LIVE_COMPANY" in env or LIVE_ROOT.exists()):
+        return live_config(env)
+    if env.get("LEKZA_RUNTIME_ENV") != "staging" or env.get("LEKZA_STAGING_DATA_ROOT") != str(ROOT):
+        return None
+    if not CONFIG.exists():
+        check(not CONFIG.with_name("mini-dashboard-signing.key").exists())
+        return None
+    check(CONFIG.resolve() == CONFIG and Path(env["LEKZA_TRANSACTION_STATE_DB"]).resolve() == ROOT/"state/transactions.db")
+    data = json.loads(CONFIG.read_text(encoding="utf8"))
+    check(data.get("scope", "pilot-v1") == "pilot-v1")
+    check(data["owner"] == env["LEKZA_STAGING_TELEGRAM_USER_IDS"] == env["LEKZA_STAGING_TELEGRAM_CHAT_IDS"])
+    check(data["bot"] == env["LEKZA_STAGING_TELEGRAM_BOT_IDS"] == env["TELEGRAM_BOT_TOKEN"].partition(":")[0])
+    books = data["books"]
+    check(set(books) == {"PILOT-01", "PILOT-02"})
+    validate_names(data)
+    for key, forbidden in (("sheet", ("LEKZA_ACCOUNTING_SPREADSHEET_ID", "LEKZA_PRODUCTION_ACCOUNTING_SPREADSHEET_ID")),
+                           ("folder", ("LEKZA_SLIP_FOLDER_ID", "LEKZA_PRODUCTION_SLIP_FOLDER_ID"))):
+        ids = {b[key] for b in books.values()}
+        check(len(ids) == len(books) and all(ids) and ids.isdisjoint(env[k] for k in forbidden))
+    return data
+
+
+def unique(values):
+    values = set(values)
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def satang(value):
+    text = str(value).strip()
+    check(re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,2})?", text))
+    amount = int(Decimal(text) * 100)
+    check(amount > 0)
+    return amount
+
+
+def confirmed_index(conn, owner, company=None):
+    """Canonical owner ledger. Legacy unscoped records stay outside company reports."""
+    expected = {}
+    for tid, co, pid, raw, direction, category in conn.execute("""
+            SELECT transaction_id, company_id, project_id, ocr_fields_json, transaction_type, category
+            FROM transaction_state WHERE telegram_user_id=? AND chat_id=? AND current_state='confirmed'
+            AND (company_id IS NOT NULL OR project_id LIKE 'PILOT-%' OR project_id LIKE 'TSK-%')""",
+            (owner, owner)):
+        check(co and pid and pid.startswith(co + "-"))
+        if company is not None and co != company:
+            continue
+        fields = json.loads(raw)
+        check(tid and tid not in expected and direction in ("income", "expense") and category)
+        expected[tid] = (co, pid, fields["date"], direction, category, satang(fields["amount"]))
+    return expected
+
+
+def reconcile(path, owner, rows, *, company=None, moving=None):
+    """Reject missing, extra, duplicated or altered confirmed entries before using totals."""
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)) as conn:
+        expected = confirmed_index(conn, owner, company)
+    if moving is not None:
+        # Recovery verifies this one row against its original hash and audit ticket.
+        expected.pop(moving, None)
+    for row in rows:
+        tid, status = transaction_key(row)
+        if status == "deleted" or tid == moving:
+            continue
+        check(str(row["submitted_by"]) == owner)
+        check(expected.pop(tid, None) == (company or row["company_id"], row["project_id"],
+              row["date"], row["type"], row["category"], satang(row["amount"])))
+    check(not expected)
+
+
+def read_books(reader, settings):
+    """Combine owner reports only, preserving each book's canonical project IDs."""
+    from copy import copy
+    path = (LIVE_ROOT if settings.get("scope") == "live-v1" else ROOT)/"state/transactions.db"
+    generation = audit_generation(path)
+    projects, transactions, seen = [], [], set()
+    for code, book in settings["books"].items():
+        scoped = copy(reader)
+        scoped.spreadsheet_id = book["sheet"]
+        project_rows, entries = scoped._read_book()
+        catalog = {}
+        for p in project_rows:
+            pid = p["project_id"]
+            check(pid == project_id(code, p["project_name"]) and pid not in catalog)
+            catalog[pid] = p["project_name"]
+            projects.append(dict(p, company_id=code, company_name=book["name"],
+                                 job_name=p["project_name"], project_name=book["name"]+" • "+p["project_name"]))
+        check(project_id(code, GENERAL) in catalog)
+        for t in entries:
+            tid, status = transaction_key(t)
+            if status == "confirmed":
+                check(tid not in seen)
+                seen.add(tid)
+            check(t["project_id"] in catalog and t["project"] == catalog[t["project_id"]])
+            transactions.append(dict(t, transaction_id=tid, status=status, company_id=code,
+                                     project=book["name"]+" • "+t["project"]))
+    reconcile(path, settings["owner"], transactions)
+    check(generation == audit_generation(path))
+    return projects, transactions
+
+
+def audit_generation(path):
+    """Never expose an in-flight relocation or a mixed two-book snapshot."""
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='slip_changes'").fetchone():
+            return 0
+        count, pending = db.execute("SELECT count(*),sum(done=0) FROM slip_changes").fetchone()
+        check(not pending)
+        return count
+
+
+def transaction_key(t):
+    tid = str(t.get("transaction_id") or "").strip()
+    status = str(t.get("status") or "").strip()
+    check(tid and status in {"deleted", "confirmed"})
+    return tid, status
+
+
+def on_hold(settings, fields):
+    # A watched company has no writable book here, even for third-party slips.
+    watched = {party_key(s) for s in settings.get("watch_names", [])}
+    return (any(party_key(fields.get(k)) in watched for k in ("payer", "payee"))
+            or transfer(settings["books"], fields))
+
+
+def transfer(books, fields):
+    def matches(field):
+        party = party_key(fields.get(field))
+        return {code for code, book in books.items() if party and party in
+                {party_key(a) for a in (code, book["name"], *book.get("aliases", []),
+                                        *book.get("bank_names", []))}}
+    return bool(matches("payer") and matches("payee"))
+
+
+def party_key(value):
+    """Bank display names vary in spacing, legal prefix and punctuation."""
+    text = normalize(unicodedata.normalize("NFKC", str(value or "")))
+    text = re.sub(r"[\s.\-(),\u200b]+", "", text)
+    return re.sub(r"^(?:ห้างหุ้นส่วนจำกัด|ห้างหุ้นส่วนจํากัด|หจก|หสจก)", "", text)
+
+
+def project_hint(text, projects):
+    marked = re.findall(r"(?:^|[|;\s])(?:โครงการ|project\b|ไซต์งาน)[ \t]*[:=]?[ \t]*([^|;\n]+)", text, re.I)
+    if marked:
+        names = []
+        for raw in marked:
+            raw = re.split(r"\s+(?=ค่าวัสดุ|ค่าแรง|ค่าขนส่ง|รายจ่าย|รายรับ|รับงวดงาน)", raw.strip())[0]
+            try:
+                project = name(raw.strip())
+            except ValueError:
+                return None, True
+            names.append(next((p for p in projects if normalize(p) == normalize(project)), project))
+        return unique(names), True
+    text = normalize(text)
+    matches = {p for p in projects | {GENERAL}
+               if len(normalize(p)) >= 4 and re.search(
+                   r"(?<![a-z0-9])" + re.escape(normalize(p)) + r"(?![a-z0-9])", text)}
+    return unique(matches), bool(matches)
+
+
+def suggest(books, fields, caption, history):
+    """Only classify from unambiguous evidence. Money/date/reference never come from hints."""
+    caption = re.sub(r"\[(?:photo|image|file|media)[^\]]*\]", "", caption or "", flags=re.I).strip()
+    note = str(fields.get("note") or "")
+    text = normalize(caption + "\n" + note)
+    payer, payee = (normalize(fields.get(k)) for k in ("payer", "payee"))
+    parties, mentioned = set(), set()
+    for code, book in books.items():
+        aliases = {normalize(s) for s in (book["name"], code, *book.get("aliases", [])) if s}
+        if any(re.search(r"(?<![a-z0-9])" + re.escape(a) + r"(?![a-z0-9])", text)
+               for a in aliases if a):
+            mentioned.add(code)
+        keys = {party_key(a) for a in aliases | set(book.get("bank_names", []))} - {""}
+        if party_key(payer) in keys:
+            parties.add((code, "expense"))
+        if party_key(payee) in keys:
+            parties.add((code, "income"))
+    if len(parties) > 1 or len(mentioned) > 1:
+        return {}
+    company = unique(mentioned | {c for c, _ in parties})
+    if not company:
+        return {}
+    result = {"company_id": company}
+    categories = {k for k, words in {**EXPENSE, **INCOME}.items() if any(word in text for word in words)}
+    types = {kind for _, kind in parties}
+    types.update("income" if k in INCOME else "expense" for k in categories)
+    for word, kind in (("รายรับ", "income"), ("รายจ่าย", "expense")):
+        if word in text:
+            types.add(kind)
+    kind = unique(types)
+    prior = []
+    if kind:
+        result["transaction_type"] = kind
+        partner = payee if kind == "expense" else payer
+        if partner and partner not in {"-", "unknown", "ไม่ระบุ"}:
+            prior = [r for r in history if r["company_id"] == company and r["transaction_type"] == kind
+                     and normalize(r["ocr_fields"].get("payee" if kind == "expense" else "payer")) == partner]
+        category = unique(categories) if categories else None
+        if not categories and len(prior) >= 2:
+            category = unique(r["category"] for r in prior)
+        if category:
+            result["category"] = category
+    projects = {r["project"] for r in history if r["company_id"] == company}
+    project, hinted = project_hint(caption + "\n" + note, projects)
+    if not hinted and len(prior) >= 2 and "ทำบุญ/บริจาค" not in categories:
+        project = unique(r["project"] for r in prior)
+    if project:
+        result.update(project=project, project_id=project_id(company, project), new_project=int(project not in projects and project != GENERAL))
+    return result
+
+
+def review_proposal(books, fields, caption, history):
+    """Only offer defaults inside an identified book with a known direction."""
+    result = suggest(books, fields, caption, history)
+    if result.get("transaction_type"):
+        code = result["company_id"]
+        if not result.get("project"):
+            result.update(project=GENERAL, project_id=project_id(code, GENERAL), new_project=0)
+        result.setdefault("category", "other")
+    return result
+
+
+@contextmanager
+def serialize_writes(path):
+    """Fence same-project creation across gateway workers, including retries."""
+    import fcntl
+    with SAVE_LOCK, Path(path).with_suffix(".company.lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def controller(wiring, google, flow, fallback, projects, provider, settings, publish, jobs=None):
+    books = settings["books"]
+    refresh = threading.local()
+    pipelines = {code: google.ProductionSavePipeline(
+        flow, google.GoogleDriveAdapter(book["folder"], provider),
+        google.GoogleSheetsAdapter(book["sheet"], provider), expected_company_id=code)
+        for code, book in books.items()}
+
+    class Router:
+        def save(self, transaction_id, **actor):
+            r = flow.get_transaction(transaction_id, **actor)
+            code = r.get("company_id")
+            check(not on_hold(settings, r["ocr_fields"]))
+            check(code in books and actor["telegram_user_id"] == actor["chat_id"] == settings["owner"])
+            check(project_id(code, name(r["project"])) == r["project_id"])
+            with serialize_writes(flow._store.path):
+                try:
+                    audit_generation(flow._store.path)
+                except ValueError as exc:
+                    # A correction began after the callback preflight. Preserve
+                    # a retryable checkpoint instead of stranding confirmed_intent.
+                    raise RuntimeError("Correction recovery in progress") from exc
+                if jobs and r["current_state"] != "confirmed":
+                    existing = jobs.catalog(code).get(r["project_id"])
+                    check(existing["state"] == "active" if existing else r["new_project"])
+                saved = pipelines[code].save(transaction_id, **actor)
+                if saved["current_state"] == "confirmed":
+                    refresh.failed = None
+                    try:
+                        try:
+                            if jobs:
+                                jobs.refresh(code)
+                        finally:
+                            # The exporter independently reconciles both books and
+                            # marks the last good view stale if a row is missing.
+                            publish()
+                    except Exception:
+                        refresh.failed = transaction_id
+                        logging.getLogger(__name__).warning("Dashboard refresh failed after confirmation")
+                return saved
+
+    class Pilot(wiring.TelegramTransactionController):
+        company_pilot = True
+        job_service = jobs
+
+        def history(self, r):
+            with closing(sqlite3.connect(flow._store.path.as_uri()+"?mode=ro", uri=True)) as db:
+                db.row_factory = sqlite3.Row
+                records = db.execute("""SELECT company_id,project,transaction_type,category,ocr_fields_json
+                    FROM transaction_state WHERE current_state='confirmed' AND company_id IS NOT NULL
+                    AND platform=? AND chat_id=? AND telegram_user_id=? AND tenant_id=?""",
+                    tuple(r[k] for k in ("platform", "chat_id", "telegram_user_id", "tenant_id")))
+                return [dict(item, ocr_fields=json.loads(item["ocr_fields_json"])) for item in records]
+
+        def begin_from_ocr(self, **handoff):
+            caption = handoff.pop("caption", "")
+            check(str(handoff["telegram_user_id"]) == str(handoff["chat_id"]) == settings["owner"])
+            view = super().begin_from_ocr(require_company=True, **handoff)
+            actor = self._actor("telegram", handoff["chat_id"], handoff["telegram_user_id"])
+            r = flow.get_transaction(view["transaction_id"], **actor)
+            if (r.get("company_id") is None or r["version"] != 1 or
+                    r["current_state"] != "waiting_project" or r.get("initial_prompt_message_id")):
+                return view
+            proposed = review_proposal(books, r["ocr_fields"], caption, self.history(r))
+            proposed.setdefault("company_id", "")
+            if jobs and proposed.get("project_id"):
+                try:
+                    existing = jobs.catalog(proposed["company_id"]).get(proposed["project_id"])
+                    if existing and existing["state"] == "active":
+                        proposed.update(project=existing["name"], new_project=0)
+                    elif existing or not proposed.get("new_project"):
+                        proposed.update(project=None, project_id=None, new_project=0)
+                except Exception:
+                    proposed.update(project=None, project_id=None, new_project=0)
+            try:
+                return self.advance(r, actor, proposed)
+            except Exception as exc:
+                if type(exc).__name__ != "StaleStateError":
+                    raise
+                return flow._view(flow.get_transaction(view["transaction_id"], **actor))
+
+        def advance(self, r, actor, changes):
+            draft = {**r, **changes}
+            if draft.get("entry_mode") or not draft.get("project_id"):
+                state = "waiting_project"
+            elif not draft.get("transaction_type"):
+                state = "waiting_type"
+            elif not draft.get("category"):
+                state = "waiting_category"
+            else:
+                state = "waiting_review"
+            changes.update(current_state=state, selected_user_id=actor["telegram_user_id"], history_json="[]")
+            return flow._view(flow._store.transition(r["transaction_id"], expected_version=r["version"],
+                allowed_from={r["current_state"]}, changes=changes, **actor))
+
+        def choices(self, r):
+            if not r["company_id"]:
+                return {wiring._project_token("company/"+code): (book["name"], {"company_id": code})
+                        for code, book in books.items()}
+            code = r["company_id"]
+            available = ({p["name"] for p in jobs.catalog(code).values() if p["state"] == "active"}
+                         if jobs else {GENERAL} | {x["project"] for x in self.history(r) if x["company_id"] == code})
+            return {wiring._project_token(project_id(code, p)): (p, {"project": p,
+                    "project_id": project_id(code, p), "new_project": 0})
+                    for p in sorted(available)}
+
+        def date_choices(self, r):
+            # Anchor choices to the draft so midnight never changes an existing button.
+            received = datetime.fromisoformat(r["created_at"].replace("Z", "+00:00"))
+            day = received.astimezone(timezone(timedelta(hours=7))).date()
+            return {wiring._project_token("date/" + d.isoformat()): d
+                    for d in (day, day - timedelta(days=1))}
+
+        def handle_callback(self, payload, **actor):
+            try:
+                ident = wiring.decode_callback(payload)
+                r = flow.get_transaction(ident.transaction_id, **actor)
+                state, action = r["current_state"], ident.action
+                if action != "cancel":
+                    check(not on_hold(settings, r["ocr_fields"]))
+                if action in ("confirm", "retry") and state != "confirmed":
+                    try:
+                        audit_generation(flow._store.path)
+                    except ValueError:
+                        return dict(ok=False, error_code="correction_pending",
+                                    message="กรุณาใช้ /job resume ให้เสร็จก่อน แล้วกดปุ่มเดิมอีกครั้ง")
+                if r.get("company_id") is None or action in ("cancel","select_manual","retry","confirm"):
+                    if r.get("company_id") is not None and action == "confirm" and state == "waiting_review":
+                        check(r["company_id"] in books and r["project_id"] == project_id(r["company_id"], name(r["project"])))
+                        check(r["transaction_type"] in ("income","expense") and r["category"])
+                        if jobs:
+                            existing = jobs.catalog(r["company_id"]).get(r["project_id"])
+                            if not (existing["state"] == "active" if existing else r["new_project"]):
+                                flow._require_current_version(r, ident.expected_version)
+                                self.advance(r, actor, dict(project=None, project_id=None, new_project=0))
+                                return self._success(r["transaction_id"], actor)
+                    result = super().handle_callback(payload, **actor)
+                    if (result.get("error_code") == "external_save_failed" and result.get("prompt")
+                            and action in ("confirm", "retry")):
+                        try:
+                            audit_generation(flow._store.path)
+                        except ValueError:
+                            # A move began between preflight and the write lock.
+                            result["prompt"]["text"] += "\nใช้ /job resume ให้เสร็จก่อน แล้วกดลองใหม่"
+                    return result
+                flow._require_current_version(r, ident.expected_version)
+                check(state in ("waiting_project","waiting_type","waiting_category","waiting_review"))
+                if state == "waiting_project" and r["entry_mode"] == "date" and action == "select_project":
+                    chosen = self.date_choices(r)[ident.value_token]
+                    return self.handle_manual_input(r["transaction_id"], r["version"], chosen.isoformat(), **actor)
+                check(not r["needs_reference"] and not r["needs_amount"] and r["entry_mode"] != "date")
+                if state == "waiting_review" and action == "manual_project":
+                    changes = dict(project=None, project_id=None, new_project=0)
+                elif state == "waiting_review" and action == "manual_category":
+                    changes = dict(category=None)
+                elif action == "back":
+                    changes = dict(entry_mode=None, company_id="", project=None, project_id=None,
+                                   category=None, transaction_type=None, new_project=0)
+                elif state == "waiting_project" and not r["entry_mode"] and action == "select_project":
+                    changes = self.choices(r)[ident.value_token][1]
+                elif state == "waiting_project" and r["company_id"] and action == "new_project":
+                    changes = {"entry_mode": "new_project"}
+                elif state == "waiting_type" and action in ("income","expense"):
+                    changes = dict(transaction_type=action, category=None)
+                elif state == "waiting_category":
+                    return super().handle_callback(payload, **actor)
+                else:
+                    raise ValueError("Invalid selection")
+                self.advance(r, actor, changes)
+                return self._success(r["transaction_id"], actor)
+            except wiring.CallbackPayloadError:
+                return self._error("malformed_callback")
+            except Exception as exc:
+                return self._flow_error(exc)
+
+        def handle_manual_input(self, transaction_id, expected_version, text, *, pending_manual_input=None, **actor):
+            try:
+                r = flow.get_transaction(transaction_id, **actor)
+                check(not on_hold(settings, r["ocr_fields"]))
+                if r.get("company_id") is None:
+                    return super().handle_manual_input(transaction_id, expected_version, text,
+                        pending_manual_input=pending_manual_input, **actor)
+                flow._require_current_version(r, expected_version)
+                if r["entry_mode"] == "new_project":
+                    check(r["company_id"] in books and r["current_state"] == "waiting_project")
+                    project = name(text)
+                    code = project_id(r["company_id"], project)
+                    option = self.choices(r).get(wiring._project_token(code))
+                    if jobs and not option:
+                        check(code not in jobs.catalog(r["company_id"]))
+                    self.advance(r, actor, dict(project=option[0] if option else project, project_id=code,
+                                                new_project=int(not option), entry_mode=None))
+                    flow.clear_manual_selection(transaction_id, **actor)
+                else:
+                    result = super().handle_manual_input(transaction_id, expected_version, text,
+                        pending_manual_input=pending_manual_input, **actor)
+                    if not result.get("ok") or r["entry_mode"] not in ("reference","amount","date"):
+                        return result
+                    updated = flow.get_transaction(transaction_id, **actor)
+                    if not updated.get("entry_mode") and updated["current_state"] == "waiting_project":
+                        self.advance(updated, actor, {})
+                return self._success(transaction_id, actor)
+            except Exception as exc:
+                result = self._flow_error(exc)
+                result["prompt"] = self._manual_error_prompt(result)
+                return result
+
+        def render(self, transaction_id, **actor):
+            prompt = super().render(transaction_id, **actor)
+            r = flow.get_transaction(transaction_id, **actor)
+            code = r.get("company_id")
+            if r["current_state"].startswith("waiting_") and on_hold(settings, r["ocr_fields"]):
+                prompt["text"] = "รอตรวจ · พบการโอนระหว่างบัญชีของกิจการหรือกิจการที่เฝ้าระวัง งดลงรายรับหรือรายจ่ายจนกว่าจะตรวจสอบ"
+                prompt["buttons"] = [dict(label="ยกเลิก", callback_data=wiring.encode_callback(
+                    transaction_id, r["version"], "cancel"))]
+                return prompt
+            if code is not None and r["entry_mode"] == "date" and r["current_state"] == "waiting_project":
+                check(prompt["version"] == r["version"])
+                prompt["text"] = ("⚠️ อาจซ้ำกับสลิปเดิม โปรดตรวจสอบ\n" if prompt.get("duplicate_candidate") else "") + (
+                    "อ่านวันที่ได้ไม่ชัดเจน เลือกวันที่ที่ตรงกับสลิป หรือพิมพ์ YYYY-MM-DD")
+                prompt["buttons"][:0] = [
+                    dict(label=f"ใช้วันที่ {day:%d/%m/%Y}", callback_data=wiring.encode_callback(
+                        transaction_id, r["version"], "select_project", token))
+                    for token, day in self.date_choices(r).items()]
+            if code is None or r.get("entry_mode"):
+                return prompt
+            if prompt["version"] != r["version"]:
+                raise ValueError("Review changed")
+            if r["current_state"] == "waiting_project":
+                if not code:
+                    prompt["text"] = ("⚠️ อาจซ้ำกับสลิปเดิม โปรดตรวจสอบ\n" if prompt.get("duplicate_candidate") else "") + "เลือกกิจการสำหรับสลิปนี้"
+                buttons = []
+                def add(label, action, token=None):
+                    buttons.append(dict(label=label,callback_data=wiring.encode_callback(
+                        transaction_id,r["version"],action,token)))
+                for token,(label,_) in self.choices(r).items():
+                    add(label,"select_project",token)
+                if code:
+                    add("➕ สร้างโครงการใหม่","new_project")
+                    add("เปลี่ยนกิจการ","back")
+                add("❌ ยกเลิก","cancel")
+                prompt["buttons"] = buttons
+            if code:
+                prompt["text"] = "กิจการ · " + books[code]["name"] + "\n" + prompt["text"]
+            if r["current_state"] == "waiting_review":
+                if r["project"] == GENERAL:
+                    prompt["text"] += "\nส่วนกลางจะไม่ถูกนับเป็นต้นทุนหรือรายรับของหน้างานเฉพาะ"
+                prompt["buttons"][1:1] = [
+                    dict(label=label, callback_data=wiring.encode_callback(
+                        transaction_id, r["version"], action))
+                    for label, action in (("🏗 เปลี่ยนโครงการ", "manual_project"),
+                                          ("🏷 เปลี่ยนหมวด", "manual_category"))]
+                if r["new_project"]:
+                    prompt["text"] += "\nเมื่อยืนยันจะสร้างโครงการนี้ในสมุดของกิจการด้วย"
+                for button in prompt["buttons"]:
+                    if "กลับ" in button["label"]:
+                        button["label"] = "✏️ แก้ไขกิจการและรายการ"
+            if r["current_state"] == "confirmed":
+                prompt["text"] += "\nโครงการ · " + r["project"]
+                prompt["text"] += "\nLK-" + hashlib.sha256(transaction_id.encode()).hexdigest()[:8]
+                with closing(sqlite3.connect(flow._store.path.as_uri()+"?mode=ro", uri=True)) as db:
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='ocr_ingress'").fetchone():
+                        usage = [json.loads(item[0]).get("ocr_meter") for item in db.execute(
+                            """SELECT ocr_result_json FROM ocr_ingress WHERE transaction_id=?
+                               AND tenant_id=? AND state='completed' AND ocr_result_json IS NOT NULL""",
+                            (transaction_id, r["tenant_id"]))]
+                        if usage and all(usage):
+                            from decimal import Decimal
+                            prompt["text"] += f"\nOCR {sum(m['calls'] for m in usage)} ครั้ง"
+                            prices = [m.get("estimated_thb") for m in usage]
+                            prompt["text"] += (f" · ประมาณ {sum(map(Decimal,prices))} บาท" if all(prices)
+                                               else " · ยังไม่ได้ระบุราคาต่อครั้ง")
+                if getattr(refresh, "failed", None) == transaction_id:
+                    prompt["text"] += "\nบันทึกแล้ว แต่ Dashboard ยังไม่อัปเดต ไม่ต้องส่งซ้ำ"
+            return prompt
+
+    return Pilot(flow, Router(), projects=projects)
