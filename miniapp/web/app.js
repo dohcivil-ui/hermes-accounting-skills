@@ -44,6 +44,7 @@ const sample=()=>{
 }
 let mode='demo',page='home',period='today',filter='all',project='',days=7,query='',current,source=[],asof=''
 const production=false
+if(live&&production)period='month'
 const viewerCopy=production
   ? {slip:'ส่งรูปสลิปของกิจการ',projects:'โครงการของกิจการ',hint:'ตรวจสอบโครงการและยอดเงินก่อนยืนยันในแชทบอต'}
   : {slip:'ส่งรูปสลิปทดสอบ',projects:'โครงการทดลอง',hint:(live?'แต่ละกิจการมีสมุดทดลองแยกกัน':'ทั้งสองโครงการใช้สมุดทดลองร่วมกัน')+' กรุณาใช้สลิปทดสอบเท่านั้น'}
@@ -421,31 +422,55 @@ function showEntry(reason){
       <small>${reason==='direct'?'ค้นหาใน Telegram ด้วยชื่อ <bdi>@lekza_hermes_staging_bot</bdi>':'Lekza Hermes Staging'}</small>
     </div></section>`
 }
-async function connect(){
+let loading=false, lastSnapshot='', lastDate='', denied=false
+function autoRefresh(){
+  const app=window.Telegram?.WebApp
+  if(document.hidden||app?.isActive===false||mode!=='telegram'||denied||
+     current||dlg.open||!['home','report'].includes(page))return
+  return connect(true)
+}
+async function connect(background=false){
   const tgApp=window.Telegram?.WebApp
-  document.body.classList.add('entryMode')
-  main.innerHTML='<div class="panel">กำลังตรวจสิทธิ์ Telegram…</div>'
-  $('aside').innerHTML=$('nav').innerHTML=''
+  if(loading||denied)return
+  if(!background){
+    document.body.classList.add('entryMode')
+    main.innerHTML='<div class="panel">กำลังตรวจสิทธิ์ Telegram…</div>'
+    $('aside').innerHTML=$('nav').innerHTML=''
+  }
   if(!tgApp?.initData)return showEntry('direct')
+  loading=true
   try{
-    tgApp.ready()
-    const res=await fetch(qa?'/api/qa':'/api/pilot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({initData:tgApp.initData}),cache:'no-store',redirect:'error'})
-    if(res.status===403)return showEntry('denied')
+    if(!background)tgApp.ready()
+    const res=await fetch(qa?'/api/qa':'/api/pilot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({initData:tgApp.initData}),cache:'no-store',redirect:'error',
+      signal:typeof AbortSignal!=='undefined'?AbortSignal.timeout?.(12000):undefined})
+    if(res.status===403){
+      denied=true
+      if(dlg.open)dlg.close()
+      $('aside').innerHTML=$('nav').innerHTML=''
+      document.body.classList.add('entryMode')
+      return showEntry('denied')
+    }
     if(!res.ok)throw Error()
     const snapshot=await res.json()
+    if(background&&(current||dlg.open||!['home','report'].includes(page)))return
     if(production?snapshot.scope!=='live-v1':qa?snapshot.scope!=='qa-v1':['live-v1','qa-v1'].includes(snapshot.scope))throw Error()
+    if(!snapshot.companies||!snapshot.parent||!snapshot.names)throw Error()
+    const fingerprint=JSON.stringify(snapshot)
+    if(background&&!stale&&lastSnapshot===fingerprint&&lastDate===now())return
+    const next=snapshot.rows.map(r=>({...r,category:categoryLabel(r.category)}))
+    Ledger.totals(next)
     stale=!!snapshot.stale
-    if(!snapshot.companies||!snapshot.parent)throw Error()
     companies=snapshot.companies;owners=snapshot.parent
     jobs=snapshot.jobs||{}
     if(project&&!owners[project])project=''
     for(const k of Object.keys(names))delete names[k]
     Object.assign(names,snapshot.names)
     asof=new Date(snapshot.stamp*1000).toLocaleString('th-TH',{timeZone:'Asia/Bangkok',dateStyle:'short',timeStyle:'short'})
-    source=snapshot.rows.map(r=>({...r,category:categoryLabel(r.category)}))
-    Ledger.totals(source)
+    source=next
+    lastSnapshot=fingerprint
+    lastDate=now()
     document.body.classList.remove('entryMode')
-    if(mode==='telegram'){rows=source;go(page,filter)}
+    if(mode==='telegram'){rows=source;render()}
     else{
       dataset('telegram')
       if(qa){
@@ -456,8 +481,15 @@ async function connect(){
       quickAction(new URLSearchParams(location.search).get('menu'))
     }
   }catch{
+    if(background){
+      stale=true
+      if(!current&&!dlg.open&&['home','report'].includes(page))render()
+      return
+    }
     document.body.classList.add('entryMode')
     showEntry('offline')
+  }finally{
+    loading=false
   }
 }
 function welcome(){
@@ -470,5 +502,13 @@ function welcome(){
   <div class="foot">เว็บทดลองส่วนตัว · ใช้ข้อมูลจำลองเท่านั้น ${button('chat','เปิด Telegram Staging ↗')}</div>`
   window.scrollTo(0,0)
 }
-if(live)connect()
+if(live){
+  if(production&&window.Telegram?.WebApp?.initData){
+    document.addEventListener('visibilitychange',autoRefresh)
+    window.addEventListener('focus',autoRefresh)
+    window.Telegram.WebApp.onEvent?.('activated',autoRefresh)
+    window.setInterval?.(autoRefresh,15000)
+  }
+  connect()
+}
 else welcome()

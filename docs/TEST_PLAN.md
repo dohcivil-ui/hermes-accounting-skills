@@ -1,5 +1,11 @@
 # Test Plan
 
+## v0.3.1 regression checks
+
+- Use synthetic exact bank aliases on either side of a transfer. Reject partial matches and ambiguous ownership.
+- Verify the confirmed Telegram receipt includes the amount to two decimals, date, direction, company, project, category and masked reference.
+- Open the live viewer with a simulated Telegram session. Check monthly totals on resume, coalesced polling, hidden tabs, open dialogs, temporary outages, recovery and access denial.
+
 ## Baseline command
 
 Run from the repository root:

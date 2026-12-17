@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import uuid
+from decimal import Decimal, InvalidOperation
 
 
 CALLBACK_PREFIX = "lk"
@@ -588,7 +589,7 @@ class TelegramTransactionController:
             return candidate_warning + "พิมพ์ชื่อโครงการสำหรับรายการนี้"
         if state == "waiting_category" and record.get("entry_mode") == "category":
             return candidate_warning + "พิมพ์หมวดรายการ"
-        if state == "waiting_review":
+        if state in ("waiting_review", "confirmed"):
             fields = record.get("ocr_fields") or {}
 
             def display(value):
@@ -603,15 +604,30 @@ class TelegramTransactionController:
             }
             transaction_type = record.get("transaction_type")
             category = record.get("category")
+            direction = display({"income": "รายรับ", "expense": "รายจ่าย"}.get(
+                transaction_type, transaction_type))
+            label = display(category_labels.get(category, category))
+            if state == "confirmed":
+                try:
+                    value = Decimal(str(fields.get("amount")))
+                    amount = f"{value:,.2f} บาท" if value.is_finite() and value > 0 else "ตรวจยอดในสมุด"
+                except InvalidOperation:
+                    amount = "ตรวจยอดในสมุด"
+                return "\n".join([
+                    "บันทึกรายการสำเร็จ",
+                    f"{direction} {amount}",
+                    f"วันที่รายการ · {display(fields.get('date'))}",
+                    f"โครงการ · {display(record.get('project'))}",
+                    f"หมวด · {label}",
+                ])
             return candidate_warning + "\n".join([
                 "ตรวจสอบข้อมูลก่อนยืนยันการบันทึก",
                 f"อ้างอิง: {display(record.get('reference_no'))}",
                 f"ยอดเงิน: {display(fields.get('amount'))} บาท",
                 f"วันที่: {display(fields.get('date'))}",
                 f"โครงการ: {display(record.get('project'))}",
-                "ประเภท: " + display({"income": "รายรับ", "expense": "รายจ่าย"}.get(
-                    transaction_type, transaction_type)),
-                f"หมวด: {display(category_labels.get(category, category))}",
+                "ประเภท: " + direction,
+                f"หมวด: {label}",
                 f"ผู้โอน: {display(fields.get('payer'))}",
                 f"ผู้รับเงิน: {display(fields.get('payee'))}",
                 f"หมายเหตุ: {display(fields.get('note'))}",
@@ -627,7 +643,6 @@ class TelegramTransactionController:
             "drive_pending": "กำลังอัปโหลดสลิป",
             "drive_uploaded": "อัปโหลดสลิปแล้ว",
             "sheets_pending": "กำลังบันทึกรายการ",
-            "confirmed": "บันทึกรายการสำเร็จ",
             "cancelled": "ยกเลิกรายการแล้ว",
             "failed": "บันทึกไม่สำเร็จ สามารถลองใหม่ได้",
         }

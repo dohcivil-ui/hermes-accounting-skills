@@ -14,6 +14,47 @@ const {privateKey,publicKey}=generateKeyPairSync('ed25519')
 const key=publicKey.export({type:'spki',format:'der'}).subarray(-32).toString('hex')
 const check=createHash('sha256').update('lekza-tg-pilot-261216/11/22').digest('hex')
 const env={PILOT_BOT_ID:'11',PILOT_OWNER_CHECK:check,PILOT_VERIFY_KEY:key}
+test('live dashboard resumes in the current month, retains good totals on outages and clears on denial', async()=>{
+ const events={},main={},dialog={},nodes={main,dialog,nav:{},aside:{},'meta[name="lekza-api"]':{}}
+ let tick,calls=0,status=200
+ const data={scope:'live-v1',stamp:1,companies:{TSK:'Alpha'},names:{a:'Site A'},parent:{a:'TSK'},rows:[]}
+ const listen=(k,f)=>{events[k]=f}
+ const ctx={window:{setInterval(fn,ms){tick=fn;assert.equal(ms,15000)},addEventListener:listen,scrollTo(){},
+   Telegram:{WebApp:{initData:'synthetic',ready(){},onEvent:listen}}},
+   document:{body:{classList:{add(){},remove(){}}},addEventListener:listen,querySelector:s=>nodes[s]},
+   location:{search:''},URLSearchParams,fetch:async()=>{
+     calls++
+     return {ok:status===200,status,json:async()=>data}
+   }}
+ const script=readFileSync(new URL('./web/app.js',import.meta.url),'utf8').replace('const production=false','const production=true')
+ runInNewContext(readFileSync(new URL('./web/ledger.js',import.meta.url),'utf8')+'\n'+script,ctx)
+ await new Promise(resolve=>setImmediate(resolve))
+ assert.equal(runInNewContext('period',ctx),'month')
+ ctx.document.hidden=true
+ await tick()
+ ctx.document.hidden=false
+ dialog.open=true
+ await events.focus()
+ dialog.open=false
+ assert.equal(calls,1)
+ data.rows.push({id:'abc',ref:'LK-00000001',date:new Date(Date.now()+7*3600000).toISOString().slice(0,8)+'01',
+   confirmed:true,project:'a',amount:1234560,type:'expense',category:'labor'})
+ await Promise.all([events.activated(),events.visibilitychange()])
+ assert.equal(calls,2)
+ assert.match(main.innerHTML,/฿12,345\.60/)
+ status=503
+ await tick()
+ assert.match(main.innerHTML,/ยอดยังไม่อัปเดต/)
+ assert.match(main.innerHTML,/฿12,345\.60/)
+ status=200
+ await tick()
+ assert.doesNotMatch(main.innerHTML,/ยอดยังไม่อัปเดต/)
+ status=403
+ await tick()
+ await tick()
+ assert.equal(calls,5)
+ assert.doesNotMatch(main.innerHTML,/฿|Site A/)
+})
 test('isolated live build refuses pilot keys, QA and mixed-company data', async t=>{
  const dir=mkdtempSync(join(tmpdir(),'lekza-test-'))
  t.after(()=>rmSync(dir,{recursive:true,force:true}))
