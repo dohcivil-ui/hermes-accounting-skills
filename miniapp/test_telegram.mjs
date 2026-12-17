@@ -23,6 +23,19 @@ test('isolated live build refuses pilot keys, QA and mixed-company data', async 
  const appText=await (await built.fetch(new Request('https://example.invalid/app.js'),{})).text()
  assert.match(appText,/t\.me\/example_live_bot/)
  assert.doesNotMatch(appText,/lekza_hermes_staging_bot/)
+ const dialog={showModal(){}},main={}
+ const nodes={main,dialog,nav:{},aside:{},'meta[name="lekza-api"]':{}}
+ const ctx={window:{addEventListener(){},scrollTo(){},Telegram:{WebApp:{initData:'synthetic',ready(){}}}},
+   document:{body:{classList:{add(){},remove(){}}},addEventListener(){},querySelector:s=>nodes[s]},
+   location:{search:'?menu=list'},URLSearchParams,fetch:async()=>({ok:true,status:200,json:async()=>({
+     scope:'live-v1',stamp:1,companies:{TSK:'Alpha'},names:{a:'Site A'},parent:{a:'TSK'},rows:[]})})}
+ runInNewContext(readFileSync(new URL('./web/ledger.js',import.meta.url),'utf8')+'\n'+appText,ctx)
+ await new Promise(resolve=>setImmediate(resolve))
+ assert.match(ctx.settings(),/Alpha · Site A/)
+ ctx.quickAction('slip')
+ assert.match(dialog.innerHTML,/ส่งรูปสลิปของกิจการ/)
+ assert.match(ctx.settings(),/โครงการของกิจการ/)
+ assert.doesNotMatch(ctx.settings()+dialog.innerHTML,/สลิปทดสอบ|โครงการทดลอง|สมุดทดลอง/)
  const runtime={LIVE_BOT_ID:'33',LIVE_OWNER_CHECK:'mock',LIVE_VERIFY_KEY:key,
    LIVE_DB:{prepare(){return {bind(){return {run(){return {meta:{changes:1}}}}}}}}}
  const post=async (scope,companies,bindings=runtime,path='/api/snapshot')=>{
@@ -109,6 +122,8 @@ test('six shortcuts use the authenticated snapshot without posting to chat',asyn
  closed=0
  ctx.quickAction('slip')
  assert.match(dialog.innerHTML,/กลับไปส่งสลิปในแชท/)
+ assert.match(dialog.innerHTML,/สลิปทดสอบ/)
+ assert.match(ctx.settings(),/โครงการทดลอง/)
  assert.equal(closed,0)
  assert.equal(requests,1)
 })

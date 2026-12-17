@@ -1,6 +1,7 @@
 """Opt-in, single-owner routing. No external writes before confirmation."""
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import hashlib
 import json
 import logging
@@ -43,6 +44,16 @@ def project_id(company, project):
     return company + "-" + hashlib.sha256(normalize(project).encode()).hexdigest()[:16]
 
 
+def validate_names(settings, *, live=False):
+    watched = settings.get("watch_names", [])
+    check(not live or watched)
+    groups = [watched]
+    for book in settings["books"].values():
+        groups.extend(([book["name"]], book.get("aliases", []), book.get("bank_names", [])))
+    for group in groups:
+        check(isinstance(group, list) and all(isinstance(s, str) and party_key(s) for s in group))
+
+
 def live_config(env):
     """Dedicated owner, fresh state and one writable company. No pilot defaults."""
     check(env["LEKZA_RUNTIME_ENV"] == "production" and env["LEKZA_LIVE_COMPANY"] == "TSK")
@@ -58,7 +69,7 @@ def live_config(env):
     check(not env.get("LEKZA_REPORT_TELEGRAM_THREAD_ID") and env["LEKZA_TENANT_ID"] == "TSK")
     check(book["sheet"] == env["LEKZA_ACCOUNTING_SPREADSHEET_ID"] and book["sheet"])
     check(book["folder"] == env["LEKZA_SLIP_FOLDER_ID"] and book["folder"])
-    check(data["watch_names"] and all(isinstance(s, str) and party_key(s) for s in data["watch_names"]))
+    validate_names(data, live=True)
     for key, filename in (("LEKZA_TRANSACTION_STATE_DB", "transactions.db"),
                           ("LEKZA_REPORT_LEDGER_DB", "deliveries.db")):
         db = LIVE_ROOT / "state" / filename
@@ -83,6 +94,7 @@ def config(env):
     check(data["bot"] == env["LEKZA_STAGING_TELEGRAM_BOT_IDS"] == env["TELEGRAM_BOT_TOKEN"].partition(":")[0])
     books = data["books"]
     check(set(books) == {"PILOT-01", "PILOT-02"})
+    validate_names(data)
     for key, forbidden in (("sheet", ("LEKZA_ACCOUNTING_SPREADSHEET_ID", "LEKZA_PRODUCTION_ACCOUNTING_SPREADSHEET_ID")),
                            ("folder", ("LEKZA_SLIP_FOLDER_ID", "LEKZA_PRODUCTION_SLIP_FOLDER_ID"))):
         ids = {b[key] for b in books.values()}
@@ -93,6 +105,48 @@ def config(env):
 def unique(values):
     values = set(values)
     return next(iter(values)) if len(values) == 1 else None
+
+
+def satang(value):
+    text = str(value).strip()
+    check(re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,2})?", text))
+    amount = int(Decimal(text) * 100)
+    check(amount > 0)
+    return amount
+
+
+def confirmed_index(conn, owner, company=None):
+    """Canonical owner ledger. Legacy unscoped records stay outside company reports."""
+    expected = {}
+    for tid, co, pid, raw, direction, category in conn.execute("""
+            SELECT transaction_id, company_id, project_id, ocr_fields_json, transaction_type, category
+            FROM transaction_state WHERE telegram_user_id=? AND chat_id=? AND current_state='confirmed'
+            AND (company_id IS NOT NULL OR project_id LIKE 'PILOT-%' OR project_id LIKE 'TSK-%')""",
+            (owner, owner)):
+        check(co and pid and pid.startswith(co + "-"))
+        if company is not None and co != company:
+            continue
+        fields = json.loads(raw)
+        check(tid and tid not in expected and direction in ("income", "expense") and category)
+        expected[tid] = (co, pid, fields["date"], direction, category, satang(fields["amount"]))
+    return expected
+
+
+def reconcile(path, owner, rows, *, company=None, moving=None):
+    """Reject missing, extra, duplicated or altered confirmed entries before using totals."""
+    with closing(sqlite3.connect(path.as_uri()+"?mode=ro", uri=True)) as conn:
+        expected = confirmed_index(conn, owner, company)
+    if moving is not None:
+        # Recovery verifies this one row against its original hash and audit ticket.
+        expected.pop(moving, None)
+    for row in rows:
+        tid, status = transaction_key(row)
+        if status == "deleted" or tid == moving:
+            continue
+        check(str(row["submitted_by"]) == owner)
+        check(expected.pop(tid, None) == (company or row["company_id"], row["project_id"],
+              row["date"], row["type"], row["category"], satang(row["amount"])))
+    check(not expected)
 
 
 def read_books(reader, settings):
@@ -121,6 +175,7 @@ def read_books(reader, settings):
             check(t["project_id"] in catalog and t["project"] == catalog[t["project_id"]])
             transactions.append(dict(t, transaction_id=tid, status=status, company_id=code,
                                      project=book["name"]+" • "+t["project"]))
+    reconcile(path, settings["owner"], transactions)
     check(generation == audit_generation(path))
     return projects, transactions
 
@@ -155,7 +210,7 @@ def transfer(books, fields):
         return {code for code, book in books.items() if party and party in
                 {party_key(a) for a in (code, book["name"], *book.get("aliases", []),
                                         *book.get("bank_names", []))}}
-    return any(a != b for a in matches("payer") for b in matches("payee"))
+    return bool(matches("payer") and matches("payee"))
 
 
 def party_key(value):
@@ -284,9 +339,13 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                 if saved["current_state"] == "confirmed":
                     refresh.failed = None
                     try:
-                        if jobs:
-                            jobs.refresh(code)
-                        publish()
+                        try:
+                            if jobs:
+                                jobs.refresh(code)
+                        finally:
+                            # The exporter independently reconciles both books and
+                            # marks the last good view stale if a row is missing.
+                            publish()
                     except Exception:
                         refresh.failed = transaction_id
                         logging.getLogger(__name__).warning("Dashboard refresh failed after confirmation")
@@ -375,7 +434,8 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                     try:
                         audit_generation(flow._store.path)
                     except ValueError:
-                        return self._flow_error(ValueError("กรุณาใช้ /job resume ให้เสร็จก่อน แล้วกดปุ่มเดิมอีกครั้ง"))
+                        return dict(ok=False, error_code="correction_pending",
+                                    message="กรุณาใช้ /job resume ให้เสร็จก่อน แล้วกดปุ่มเดิมอีกครั้ง")
                 if r.get("company_id") is None or action in ("cancel","select_manual","retry","confirm"):
                     if r.get("company_id") is not None and action == "confirm" and state == "waiting_review":
                         check(r["company_id"] in books and r["project_id"] == project_id(r["company_id"], name(r["project"])))
@@ -386,7 +446,15 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                                 flow._require_current_version(r, ident.expected_version)
                                 self.advance(r, actor, dict(project=None, project_id=None, new_project=0))
                                 return self._success(r["transaction_id"], actor)
-                    return super().handle_callback(payload, **actor)
+                    result = super().handle_callback(payload, **actor)
+                    if (result.get("error_code") == "external_save_failed" and result.get("prompt")
+                            and action in ("confirm", "retry")):
+                        try:
+                            audit_generation(flow._store.path)
+                        except ValueError:
+                            # A move began between preflight and the write lock.
+                            result["prompt"]["text"] += "\nใช้ /job resume ให้เสร็จก่อน แล้วกดลองใหม่"
+                    return result
                 flow._require_current_version(r, ident.expected_version)
                 check(state in ("waiting_project","waiting_type","waiting_category","waiting_review"))
                 if state == "waiting_project" and r["entry_mode"] == "date" and action == "select_project":
@@ -454,7 +522,7 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
             r = flow.get_transaction(transaction_id, **actor)
             code = r.get("company_id")
             if r["current_state"].startswith("waiting_") and on_hold(settings, r["ocr_fields"]):
-                prompt["text"] = "รอตรวจ · พบการโอนระหว่างกิจการ งดลงรายรับหรือรายจ่ายจนกว่าจะตรวจสอบ"
+                prompt["text"] = "รอตรวจ · พบการโอนระหว่างบัญชีของกิจการหรือกิจการที่เฝ้าระวัง งดลงรายรับหรือรายจ่ายจนกว่าจะตรวจสอบ"
                 prompt["buttons"] = [dict(label="ยกเลิก", callback_data=wiring.encode_callback(
                     transaction_id, r["version"], "cancel"))]
                 return prompt

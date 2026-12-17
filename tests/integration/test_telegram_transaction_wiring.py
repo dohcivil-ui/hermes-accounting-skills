@@ -1120,6 +1120,55 @@ class TelegramTransactionWiringTests(unittest.TestCase):
         durable = self.flow.get_transaction(self.record["transaction_id"], **self.actor)
         self.assertEqual(durable["current_state"], "cancelled")
 
+    def test_live_denial_never_delegates_and_recovery_keeps_buttons(self):
+        from unittest.mock import AsyncMock
+        plugin = load_module("live_gates", PLUGIN_PATH)
+        delegated = []
+        class Adapter:
+            async def _handle_callback_query(self, update, context):
+                delegated.append("callback")
+
+            async def _handle_text_message(self, update, context):
+                delegated.append("text")
+
+            async def _handle_command(self, update, context):
+                delegated.append("command")
+
+        user = types.SimpleNamespace(id=42)
+        message = types.SimpleNamespace(chat_id=42,from_user=user,message_id=2,reply_text=AsyncMock())
+        query = types.SimpleNamespace(message=message,from_user=user,answer=AsyncMock(),edit_message_text=AsyncMock())
+        update = types.SimpleNamespace(message=message,callback_query=query)
+        with patch.dict(sys.modules, {"live_adapter":types.SimpleNamespace(TelegramAdapter=Adapter)}), \
+             patch.dict(os.environ, {"LEKZA_RUNTIME_ENV":"production","LEKZA_LIVE_COMPANY":"TSK"}, clear=True), \
+             patch.object(plugin, "_validate_staging_actor") as validate, \
+             patch.object(plugin, "_load_runtime_module") as pilot, \
+             patch.object(plugin, "_controller_from_environment") as controller:
+            pilot.return_value.config.return_value = {"owner":"42"}
+            self.assertTrue(plugin._patch_module("live_adapter"))
+            adapter = Adapter()
+            for problem in (PermissionError(),ValueError()):
+                validate.side_effect = problem
+                for message.text in ("/menu","/start","/help"):
+                    asyncio.run(adapter._handle_command(update,None))
+                message.text = "ordinary message"
+                asyncio.run(adapter._handle_text_message(update,None))
+                query.data = "other:command"
+                asyncio.run(adapter._handle_callback_query(update,None))
+            controller.assert_not_called()
+            self.assertEqual(delegated,[])
+            validate.side_effect = None
+            controller.return_value.handle_manual_message.return_value = None
+            asyncio.run(adapter._handle_text_message(update,None))
+            self.assertEqual(delegated,["text"])
+            controller.return_value.handle_callback.return_value = dict(
+                ok=False,error_code="correction_pending",message="ใช้ /job resume แล้วกดปุ่มเดิม")
+            for action in ("cf","rt"):
+                query.data = "lk:test:1:"+action
+                asyncio.run(adapter._handle_callback_query(update,None))
+            self.assertEqual(message.reply_text.await_count,2)
+            self.assertIn("/job resume",message.reply_text.await_args.args[0])
+            query.edit_message_text.assert_not_called()
+
     def test_staging_menu_bypasses_slip_text_and_is_private(self):
         from unittest.mock import AsyncMock, Mock
         plugin = load_module("menu_wiring", PLUGIN_PATH)

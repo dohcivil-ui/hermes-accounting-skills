@@ -119,20 +119,88 @@ class CorrectionTests(unittest.TestCase):
     def act(self, text):
         return self.service.confirm(self.preview(text),"owner")
 
-    def view(self):
+    def report_rows(self):
         books = {b.spreadsheet_id:b for b in self.books.values()}
         class Reader(reporting.ReportingSheetsReader):
             def _get(self, area):
                 return books[self.spreadsheet_id]._get(area)
         reader = Reader("qa",Mock(),session=Mock())
-        projects, rows = routes.read_books(reader,self.settings)
-        owned = {r[0]:tuple(r[1:]) for r in self.db.execute(
-            "SELECT transaction_id, company_id, project_id FROM transaction_state WHERE current_state='confirmed'")}
+        return reader, routes.read_books(reader,self.settings)
+
+    def view(self):
+        reader, (projects, rows) = self.report_rows()
+        owned = routes.confirmed_index(self.db, "owner")
         view = summarize(projects,rows,owned,reporting)
         history = set()
         add_changes(view,self.db,"owner",history)
         add_jobs(view,reader,self.settings,history,jobs)
         return view, projects, rows
+
+    def test_drift_does_not_freeze_or_send_daily_message(self):
+        self.act(self.command)
+        sheet = self.books[B].data["Transactions"]
+        ledger = reporting.DeliveryLedger(self.path.parent/"synthetic-deliveries.db")
+        reader, sender = Mock(), Mock()
+        reader.read.side_effect = lambda: self.report_rows()[1]
+        runner = reporting.ReportRunner(reader, sender, ledger, Mock(), destination="telegram:fixture")
+        now = datetime.fromisoformat("2026-12-16T21:00+07:00")
+        for amount in (7000, 70000.01):
+            sheet[-1][9] = amount
+            with self.assertRaises(ValueError):
+                runner.run("daily", now)
+        original = sheet.pop()
+        with self.assertRaises(ValueError):
+            runner.run("daily", now)
+        sender.send_text.assert_not_called()
+        with ledger._connection() as conn:
+            self.assertFalse(conn.execute("SELECT 1 FROM sqlite_master WHERE name='daily_text'").fetchone())
+            self.assertFalse(conn.execute("SELECT 1 FROM report_deliveries").fetchone())
+        original[9] = 70000
+        sheet.append(original)
+        for row in sheet[1:]:
+            row[17] = "2026-12-16T20:00:00+07:00"
+        sender.send_text.return_value = "mock-id"
+        self.assertEqual(runner.run("daily", now).delivered,1)
+        self.assertIn("70,000",sender.send_text.call_args.args[1])
+        self.assertEqual(runner.run("daily", now).delivered,0)
+        sender.send_text.assert_called_once()
+
+    def test_inconsistent_books_block_reports_pdf_and_close(self):
+        self.act(self.command)
+        sheet = self.books[B].data["Transactions"]
+        original = sheet[-1]
+        token = self.preview("/job close "+PID)
+        for mutation in ("missing","extra","amount","date","type","project","category","submitted_by"):
+            with self.subTest(mutation=mutation):
+                if mutation == "missing":
+                    sheet.pop()
+                elif mutation == "extra":
+                    sheet.append(["unexpected"] + original[1:])
+                else:
+                    sheet[-1] = list(original)
+                    sheet[-1][sheet[0].index(mutation)] = dict(
+                        amount=7000, date="2026-12-15", type="income", project="Wrong",
+                        category="labor", submitted_by="other")[mutation]
+                try:
+                    with self.assertRaises(ValueError):
+                        self.view()
+                    for action in ("close", "pdf"):
+                        with self.assertRaises(ValueError):
+                            self.service.command("/job "+action+" "+PID,"owner")
+                    if mutation=="missing":
+                        with self.assertRaises(ValueError):
+                            self.service.confirm(token,"owner")
+                    self.assertEqual(self.books[B].data["Project_Summary"][2][2], "active")
+                finally:
+                    sheet[2:] = [original]
+        self.assertEqual(len(self.view()[0]["rows"]), 2)
+        self.assertIn("+30,000.00",self.act("/job close "+PID))
+
+    def test_extra_active_copy_in_source_rejects_destination_close(self):
+        self.act(self.command)
+        self.books[A].data["Transactions"][1][15] = "confirmed"
+        with self.assertRaises(jobs.Reject):
+            self.preview("/job close "+PID)
 
     def test_wrong_book_correct_reconcile_close(self):
         self.assertEqual(2,len(self.view()[0]["rows"]))

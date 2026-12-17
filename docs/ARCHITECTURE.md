@@ -25,7 +25,11 @@ book. Never copy the pilot state or its credentials into Production.
 The live state directory is /data/lekza-live/state. Its company-books.json
 has scope live-v1, bot, owner, owner_check, watch_names and a books mapping
 with only TSK. The watched names identify the other company's bank aliases
-for manual review and do not authorize opening its book. Set the live
+for manual review and do not authorize opening its book. Use a nonempty
+array of names for watch_names. Optional aliases and bank_names must also
+be arrays of valid names. Hold transfers between known accounts even when
+both accounts belong to one company. Reject failed Live identity checks
+before handing commands or text to the general assistant. Set the live
 company and tenant to TSK. Both bot tokens must identify the same bot.
 Use transactions.db and deliveries.db under that directory. Verify the
 intended book, Drive parent, bot identity and ownership against the
@@ -55,8 +59,13 @@ interruption. Never resubmit the receipt. If identity checks fail, reconcile
 the audit, file parent and both books manually before continuing. Keep the
 books exclusive to this writer. Refresh the read-only Mini App after changes.
 
-The Dashboard requires exact equality of confirmed transaction IDs between
-the two pilot books and owner-scoped company rows in SQLite. Legacy single-book
+Company reports, project close, PDF and Dashboard compare confirmed IDs
+in both directions against the owner's SQLite ledger. The company, project,
+date, direction, category and exact satang must match. A discrepancy blocks
+publication and close. The recovery writer checks all other rows while
+verifying the moving row against its original hash and audit ticket.
+Deploy the reader, company routing, job service and exporter together.
+Legacy single-book
 rows without a company or pilot project are outside that comparison. On read
 failure a signed warning updates the status of the last verified snapshot.
 If the publisher cannot reach the viewer, the chat warning and displayed

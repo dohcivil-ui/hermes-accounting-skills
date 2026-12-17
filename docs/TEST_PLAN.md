@@ -34,6 +34,15 @@ with `node miniapp/build.mjs <external-output-directory>`.
 5. Check that a 21:05 confirmation dated on the prior report day appears
    once as a separate note at the next 21:00 Bangkok run. Verify that
    rerunning does not resend and that a transfer stays outside totals.
+6. After correction, remove the expense in the synthetic destination,
+   restore it with a one-satang difference, and add an extra confirmed ID.
+   Each mismatch must block reporting, PDF and closing. Check that the
+   Dashboard retains its verified snapshot with a warning. Restore the row
+   and check that the daily message can be delivered exactly once.
+7. Reject malformed name lists and hold transfers between known accounts.
+   Verify Live denials do not delegate to Hermes. During a pending correction,
+   both confirm and retry must show the recovery instruction. Verify the
+   built Live viewer does not advise sending test slips.
 
 - Contract: required runtime paths, skill frontmatter, and plugin manifests.
 - Unit: AksonOCR error/success behavior and Telegram button-label behavior.

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from miniapp.sync_staging import summarize, sync, add_jobs, _collect
+from miniapp.sync_staging import summarize, sync, add_jobs, _collect, _export
 from types import SimpleNamespace
 
 
@@ -22,7 +22,7 @@ class ExportTests(unittest.TestCase):
     def setUp(self):
         self.projects = [dict(project_id=n+'-a', company_id=n, company_name=n, job_name='A')
                          for n in ('PILOT-01', 'PILOT-02')]
-        self.ids = {'private-identifier': ('PILOT-01','PILOT-01-a')}
+        self.ids = {'private-identifier': ('PILOT-01','PILOT-01-a','2026-12-16','expense','materials',100)}
         self.row = dict(project_id='PILOT-01-a', company_id='PILOT-01', project='A', transaction_id='private-identifier',
                         reference_no='private-ref', status='confirmed', date='2026-12-16',
                         amount='1.00', type='expense', category='materials', payer='private-payer',
@@ -36,7 +36,7 @@ class ExportTests(unittest.TestCase):
     def test_live_view_rejects_pilot_books_and_mixed_snapshots(self):
         projects = [dict(project_id="TSK-a", company_id="TSK", company_name="Alpha", job_name="A")]
         row = dict(self.row, project_id="TSK-a", company_id="TSK")
-        ids = {"private-identifier": ("TSK", "TSK-a")}
+        ids = {"private-identifier": ("TSK", "TSK-a","2026-12-16","expense","materials",100)}
         self.assertEqual(summarize(projects, [row], ids, Reporting, live=True)["scope"], "live-v1")
         for rejected in (self.projects, projects + self.projects):
             with self.assertRaises(ValueError):
@@ -46,7 +46,7 @@ class ExportTests(unittest.TestCase):
 
     def test_confirmed_ids_must_match_in_both_directions(self):
         extra = dict(self.row, transaction_id='missing', amount='2500.00')
-        owned = dict(self.ids, missing=('PILOT-01','PILOT-01-a'))
+        owned = dict(self.ids, missing=('PILOT-01','PILOT-01-a','2026-12-16','expense','materials',250000))
         for rows, ids in (([self.row], owned),
                           ([self.row, dict(extra, status='deleted')], owned),
                           ([self.row, extra], self.ids),
@@ -75,19 +75,25 @@ class ExportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch('sys.path', list(sys.path)), \
                 patch.dict('sys.modules', query_accounting=query, project_jobs=SimpleNamespace()), \
                 patch('miniapp.sync_staging.add_jobs') as jobs:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"plugins/accounting-slip-bridge"))
             path = Path(folder) / 'synthetic.db'
             db = sqlite3.connect(path)
             try:
                 db.execute("""CREATE TABLE transaction_state (transaction_id,company_id,project_id,
-                           telegram_user_id,chat_id,current_state,amount)""")
+                           telegram_user_id,chat_id,current_state,ocr_fields_json,transaction_type,category)""")
                 db.execute("""INSERT INTO transaction_state VALUES
-                           ('private-identifier','PILOT-01','PILOT-01-a','qa','qa','confirmed',2500)""")
+                           ('private-identifier','PILOT-01','PILOT-01-a','qa','qa','confirmed',
+                           '{"amount":2500,"date":"2026-12-16"}','expense','materials')""")
                 db.commit()
                 with self.assertRaises(ValueError):
                     _collect({}, path, 'qa')
                 jobs.assert_not_called()
                 entries.append(dict(self.row, amount='2500.00'))
                 self.assertEqual(_collect({}, path, 'qa')['rows'][0]['amount'], 250000)
+                for field, changed in (("amount","2499.99"),("amount","2500.001"),("date","2026-12-15"),
+                                       ("type","income"),("category","labor")):
+                    with self.subTest(field=field), patch.dict(entries[0], {field:changed}), self.assertRaises(ValueError):
+                        _collect({},path,'qa')
                 db.execute("UPDATE transaction_state SET current_state='waiting_review'")
                 db.commit()
                 with self.assertRaises(ValueError):
@@ -95,6 +101,23 @@ class ExportTests(unittest.TestCase):
                 jobs.assert_called_once()
             finally:
                 db.close()
+
+    def test_mismatch_publishes_only_a_stale_notice(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            state = root / "state"
+            state.mkdir()
+            (state/"transactions.db").touch()
+            (state/"mini-dashboard-signing.key").touch()
+            for live, scope in ((True,"live-stale-v1"),(False,"pilot-stale-v1")):
+                with patch.dict("os.environ", LEKZA_TRANSACTION_STATE_DB=str(state/"transactions.db")), \
+                     patch("miniapp.sync_staging._collect", side_effect=ValueError("mismatch")), \
+                     patch("miniapp.sync_staging._publish") as publish, self.assertRaises(ValueError):
+                    _export({}, root, "qa", live=live)
+                publish.assert_called_once()
+                notice = publish.call_args.args[0]
+                self.assertEqual(set(notice), {"scope","stamp"})
+                self.assertEqual(notice["scope"],scope)
 
     def test_wrong_owner_duplicate_or_bad_amount(self):
         for rows, ids in (([self.row], {}), ([self.row, self.row], self.ids),

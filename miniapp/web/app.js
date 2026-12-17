@@ -24,7 +24,8 @@ const fmt=n=>(n/100).toLocaleString('en-US',{minimumFractionDigits:n%100?2:0,max
 const dateTH=(s,year=true)=>new Date(s).toLocaleDateString('th-TH',{day:'numeric',month:'short',year:year?'numeric':undefined,timeZone:'Asia/Bangkok'})
 const now=()=>qa&&source.length?source.map(r=>r.date).sort().at(-1):Ledger.today()
 const cats=['ค่าวัสดุ','ค่าแรง','ค่าน้ำมัน','ค่าขนส่ง','ค่าจ้างเหมา','รับเงินงวด','อื่น ๆ']
-const names={'PILOT-01':'โครงการทดลอง 01','PILOT-02':'โครงการทดลอง 02'}
+const live=!!document.querySelector('meta[name="lekza-api"]')
+const names=live?{}:{'PILOT-01':'โครงการทดลอง 01','PILOT-02':'โครงการทดลอง 02'}
 const labels={company:'กิจการ',income:'รายรับ',expense:'รายจ่าย',net:'คงเหลือสุทธิ',date:'วันที่',amount:'จำนวนเงิน',type:'ประเภท',ref:'เลขอ้างอิง',project:'โครงการ',category:'หมวด',payer:'ผู้จ่าย',payee:'ผู้รับ',note:'หมายเหตุ',confirmed:'สถานะ'}
 const status=b=>b?'ยืนยันแล้ว':'รอยืนยัน'
 const sample=()=>{
@@ -42,8 +43,10 @@ const sample=()=>{
   return rows
 }
 let mode='demo',page='home',period='today',filter='all',project='',days=7,query='',current,source=[],asof=''
-const live=!!document.querySelector('meta[name="lekza-api"]')
 const production=false
+const viewerCopy=production
+  ? {slip:'ส่งรูปสลิปของกิจการ',projects:'โครงการของกิจการ',hint:'ตรวจสอบโครงการและยอดเงินก่อนยืนยันในแชทบอต'}
+  : {slip:'ส่งรูปสลิปทดสอบ',projects:'โครงการทดลอง',hint:(live?'แต่ละกิจการมีสมุดทดลองแยกกัน':'ทั้งสองโครงการใช้สมุดทดลองร่วมกัน')+' กรุณาใช้สลิปทดสอบเท่านั้น'}
 const qa=!production&&live&&typeof location!=='undefined'&&new URLSearchParams(location.search).get('qa')==='1'
 let stale=false
 const notice=()=>stale?'<div class="panel" role="alert">ยอดยังไม่อัปเดต · กำลังแสดงยอดล่าสุดที่ตรวจผ่าน กรุณาตรวจสอบการซิงก์ก่อนใช้ยอด</div>':''
@@ -83,7 +86,7 @@ function quickAction(key){
   if(!shortcuts.some(([id])=>id===key))return
   if(dlg.open)dlg.close()
   if(key==='slip'){
-    modal(`<h2>ส่งสลิป</h2><p>กลับไปที่แชทบอต กดปุ่มแนบไฟล์แล้วส่งรูปสลิปทดสอบพร้อมคำบรรยาย เช่น</p>
+    modal(`<h2>ส่งสลิป</h2><p>กลับไปที่แชทบอต กดปุ่มแนบไฟล์แล้ว${viewerCopy.slip}พร้อมคำบรรยาย เช่น</p>
       <blockquote>ชื่อกิจการ | โครงการ ถนน A | ค่าวัสดุ</blockquote>
       <p>ตรวจยอดและเลขอ้างอิงก่อนกดยืนยัน</p>${button('close-app',icon('send')+' กลับไปส่งสลิปในแชท','primary')}`)
   }else if(key==='income'||key==='expense'){
@@ -243,9 +246,9 @@ function settings(){
     <h3>ดูข้อมูลจาก Google Sheets</h3>
     <p>เลือก CSV ของแท็บ Transactions จาก Staging เพื่อดูยอดในหน่วยความจำชั่วคราว ปิดหรือโหลดหน้าใหม่เพื่อล้างข้อมูล ไม่มีการเขียนกลับ</p>
     <label class="file">เลือกไฟล์ CSV<input type="file" id="import" accept=".csv,text/csv"></label>`}</section>
-    <section class="panel"><h2>โครงการทดลอง</h2>
+    <section class="panel"><h2>${viewerCopy.projects}</h2>
     ${Object.entries(projectNames()).map(([id,n])=>button('project:'+id,`<span>${esc(n)}<small>${esc(id)}</small></span>${icon('arrow')}`,'projectRow')).join('')}
-    <p>${live?'แต่ละกิจการมีสมุดทดลองแยกกัน':'ทั้งสองโครงการใช้สมุดทดลองร่วมกัน'} กรุณาใช้สลิปทดสอบเท่านั้น</p>
+    <p>${viewerCopy.hint}</p>
     ${live?'':button('welcome','กลับหน้าต้อนรับ','plain')}
     <h3>รายงาน</h3>${button('print',icon('report')+' พิมพ์สรุป / บันทึก PDF','plain')}
     <p>พิมพ์ยอดยืนยันแยกตามโครงการของทุกวันที่มีข้อมูลในชุดนี้</p>

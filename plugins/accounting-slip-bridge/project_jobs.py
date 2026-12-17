@@ -208,8 +208,8 @@ class Jobs:
         require(self.pilot.project_id(co, self.pilot.GENERAL) in result)
         return result
 
-    def read(self, co, *, recovery=False):
-        if not recovery:
+    def read(self, co, *, moving=None):
+        if moving is None:
             generation = self.pilot.audit_generation(self.path)
         sheet = self.sheet(co)
         jobs = self.catalog(co)
@@ -245,7 +245,11 @@ class Jobs:
                     t["project"] == jobs[t["project_id"]]["name"] and t.get("status"))
             seen.add(t["transaction_id"])
             rows.append(t)
-        if not recovery:
+        try:
+            self.pilot.reconcile(self.path, self.settings["owner"], rows, company=co, moving=moving)
+        except ValueError as exc:
+            raise Reject("รายการในสมุดไม่ตรงกับข้อมูลยืนยัน กรุณาตรวจสอบก่อนใช้ยอด") from exc
+        if moving is None:
             require(generation == self.pilot.audit_generation(self.path))
         return jobs, rows, ids
 
@@ -314,6 +318,11 @@ class Jobs:
 
     def propose(self, co, pid, action, arg, actor, ticket=None):
         require(actor == self.settings["owner"] and co in self.settings["books"])
+        if action in ("close", "pdf"):
+            # Also reject a second active copy in another book.
+            for other in self.settings["books"]:
+                if other != co:
+                    self.read(other)
         jobs, rows, ids = self.read(co)
         old = jobs.get(pid)
         stamp = datetime.now(BANGKOK).isoformat()
@@ -471,7 +480,7 @@ class Jobs:
         old, new = (json.loads(change[k]) for k in ("before_json", "after_json"))
         src, dst = old["company_id"], new["company_id"]
         def write_side(co, location, remove):
-            jobs, rows, ids = self.read(co, recovery=True)
+            jobs, rows, ids = self.read(co, moving=tid)
             pid = location["project_id"]
             require(jobs[pid]["state"] == "active" and jobs[pid]["name"] == location["project"])
             current = next((t for t in rows if t["transaction_id"] == tid), None)

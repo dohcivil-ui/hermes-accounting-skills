@@ -49,6 +49,14 @@ class PilotTests(unittest.TestCase):
             for payer,payee in (("Alpha","Beta"),("Beta","Alpha"),("shop","Beta")):
                 self.assertTrue(routes.on_hold(data,dict(payer=payer,payee=payee)))
             self.assertFalse(routes.on_hold(data,dict(payer="Alpha",payee="shop")))
+            for key in ("watch_names", "aliases", "bank_names"):
+                for bad in ("Beta", {"Beta": True}, [None], ["หจก."], [""], [] if key=="watch_names" else 33):
+                    broken = json.loads(json.dumps(data))
+                    target = broken if key=="watch_names" else broken["books"]["TSK"]
+                    target[key] = bad
+                    path.write_text(json.dumps(broken))
+                    with self.subTest(key=key,bad=bad), self.assertRaises(ValueError):
+                        routes.config(env)
             data["books"]["PILOT-02"] = BOOKS["PILOT-02"]
             path.write_text(json.dumps(data))
             with self.assertRaises(ValueError):
@@ -106,15 +114,21 @@ class PilotTests(unittest.TestCase):
     def test_confirm_during_correction_keeps_review_or_retry(self):
         tx = self.begin('Alpha | โครงการ ถนน A | ค่าวัสดุ')
         with patch.object(routes, "audit_generation", side_effect=ValueError):
-            self.assertIn("/job resume", self.choose(tx, "คอนเฟิร์ม")["message"])
+            blocked = self.choose(tx, "คอนเฟิร์ม")
+            self.assertEqual("correction_pending",blocked["error_code"])
+            self.assertIn("/job resume",blocked["message"])
             self.assertEqual(self.flow.get_transaction(tx, **self.actor)["current_state"], "waiting_review")
-        with patch.object(routes, "audit_generation", side_effect=[0, ValueError()]), \
+        with patch.object(routes, "audit_generation", side_effect=[0, ValueError(), ValueError()]), \
                 patch.object(routes, "serialize_writes", return_value=nullcontext()):
-            self.assertFalse(self.choose(tx, "คอนเฟิร์ม")["ok"])
+            failed = self.choose(tx, "คอนเฟิร์ม")
+            self.assertFalse(failed["ok"])
+            self.assertIn("/job resume",failed["prompt"]["text"])
         prompt = self.ctrl.render(tx, **self.actor)
         self.assertTrue(any("ลองใหม่" in b["label"] for b in prompt["buttons"]))
         with patch.object(routes, "audit_generation", side_effect=ValueError):
-            self.assertIn("/job resume", self.choose(tx, "ลองใหม่")["message"])
+            retry = self.choose(tx, "ลองใหม่")
+            self.assertEqual("correction_pending", retry["error_code"])
+            self.assertIn("/job resume", retry["message"])
 
     def test_date_choices_are_explicit_and_versioned(self):
         tx = self.begin('Alpha | โครงการ ถนน A | ค่าวัสดุ', date=None)
@@ -151,6 +165,16 @@ class PilotTests(unittest.TestCase):
         self.assertTrue(self.choose(tx,'ส่วนกลาง')['ok'])
         self.assertTrue(self.choose(tx,'รายรับ')['ok'])
         self.assertEqual('waiting_review',self.choose(tx,'รับงวดงาน')['prompt']['current_state'])
+
+    def test_own_account_aliases_only_allow_cancel(self):
+        with patch.dict(BOOKS["PILOT-01"], bank_names=["Alpha Ltd"]):
+            tx = self.begin("Alpha | โครงการ A | รับงวดงาน",payer="Alpha",payee="Alpha Ltd")
+            prompt = self.ctrl.render(tx, **self.actor)
+            self.assertIn("รอตรวจ", prompt["text"])
+            self.assertEqual([b["label"] for b in prompt["buttons"]], ["ยกเลิก"])
+            payload = wiring.encode_callback(tx, prompt["version"], "confirm")
+            self.assertFalse(self.ctrl.handle_callback(payload, **self.actor)["ok"])
+            self.assertTrue(self.choose(tx,"ยกเลิก")["ok"])
 
     def test_transfer_only_allows_cancel_and_no_shared_retry(self):
         tx = self.begin(payer='Alpha',payee='Beta')

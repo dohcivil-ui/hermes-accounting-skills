@@ -36,10 +36,11 @@ def summarize(projects, transactions, owned, reporting, *, live=False):
             continue
         code = t["project_id"]
         guard(code in parent and parent[code] == t["company_id"])
-        guard(identity and owned.get(identity) == (parent[code], code) and identity not in seen)
+        guard(identity not in seen)
         seen.add(identity)
         cents = reporting._amount(t["amount"]) * 100
         guard(0 < cents <= 999999999999 and cents % 1 == 0 and t["type"] in ("income", "expense"))
+        guard(owned.get(identity) == (parent[code], code, t["date"], t["type"], t["category"], int(cents)))
         short_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
         rows.append(dict(id=short_id, ref="LK-" + short_id[:8], project=code,
                          date=reporting._transaction_date(t["date"]).isoformat(),
@@ -144,22 +145,21 @@ def _export(settings, root, uid, *, live):
 def _collect(settings, db, uid):
     sys.path.insert(0, "/data/skills/accounting/conversational-accounting-agent/scripts")
     import query_accounting as q
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import company_pilot
+    import project_jobs
+    generation = company_pilot.audit_generation(db)
     reader = q.build_reader()
     projects, tx = reader.read()
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
-        owned = {row[0]: row[1:] for row in conn.execute(
-            """SELECT transaction_id, company_id, project_id FROM transaction_state
-               WHERE telegram_user_id=? AND chat_id=? AND current_state=?
-               AND (company_id IS NOT NULL OR project_id LIKE 'PILOT-%')""",
-            (uid, uid, "confirmed"))}
+        owned = company_pilot.confirmed_index(conn, uid)
         history = {r[0] for r in conn.execute("SELECT DISTINCT project_id FROM transaction_state")}
     history.update(t["project_id"] for t in tx)
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import project_jobs
     payload = summarize(projects, tx, owned, q._reporting_module(), live=settings.get("scope") == "live-v1")
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         add_changes(payload, conn, uid, history)
     add_jobs(payload, reader, settings, history, project_jobs)
+    guard(company_pilot.audit_generation(db) == generation)
     return payload
 
 

@@ -447,16 +447,21 @@ def _patch_module(mod_name, *, strict=False):
         message = getattr(update, "message", None) or getattr(update, "effective_message", None)
         raw = (getattr(message, "text", None) or "").strip()
         command = raw.lower()
-        if _company_menu() and (raw == "/job" or raw.startswith(("/job ", "/start job_"))):
-            return await job_command(message, raw)
-        if _company_menu() and (command in ("/start", "/menu") or
-                (not _live_company() and command == "/start@lekza_hermes_staging_bot")):
-            chat = str(getattr(message, "chat_id", None) or "")
-            user = str(getattr(getattr(message, "from_user", None), "id", None) or "")
+        chat = str(getattr(message, "chat_id", None) or "")
+        user = str(getattr(getattr(message, "from_user", None), "id", None) or "")
+        live = _live_company()
+        menu = _company_menu() and (command in ("/start", "/menu") or
+                (not live and command == "/start@lekza_hermes_staging_bot"))
+        if live or menu:
             try:
                 _menu_owner(chat, user)
             except Exception:
+                if live:
+                    return
                 return await _original(self, update, context)
+        if _company_menu() and (raw == "/job" or raw.startswith(("/job ", "/start job_"))):
+            return await job_command(message, raw)
+        if menu:
             return await _chat_shortcut(message, "menu", chat, user)
         return await _original(self, update, context)
 
@@ -478,6 +483,12 @@ def _patch_module(mod_name, *, strict=False):
                     else "ยังยืนยันผลไม่ได้ กรุณาตรวจ Dashboard ก่อนทำซ้ำ")
             return await query.edit_message_text(text=result, parse_mode=None)
         if not data.startswith("lk:"):
+            if _live_company():
+                try:
+                    _menu_owner(str(getattr(getattr(query, "message", None), "chat_id", "")),
+                                str(getattr(getattr(query, "from_user", None), "id", "")))
+                except Exception:
+                    return
             return await _original(self, update, context)
         answer = getattr(query, "answer", None)
         long_running = data.rsplit(":", 1)[-1] in {"cf", "rt"}
@@ -501,6 +512,9 @@ def _patch_module(mod_name, *, strict=False):
                 await answer(
                     text="สำเร็จ" if result.get("ok") else "ไม่สามารถดำเนินการได้"
                 )
+            if result.get("error_code") == "correction_pending":
+                # Reply separately so the original confirm/retry buttons survive recovery.
+                return await message.reply_text(result["message"], parse_mode=None)
             if result.get("prompt"):
                 await _show_prompt(mod, query, result["prompt"])
         except Exception:
@@ -522,6 +536,12 @@ def _patch_module(mod_name, *, strict=False):
         if from_user is None:
             from_user = getattr(update, "effective_user", None)
         user_id_value = getattr(from_user, "id", None)
+        live = _live_company()
+        if live:
+            try:
+                _menu_owner(str(chat_id_value or ""), str(user_id_value or ""))
+            except Exception:
+                return
         message_id_value = getattr(message, "message_id", None)
         if message_id_value is None:
             message_id_value = getattr(update, "update_id", None)
@@ -572,7 +592,8 @@ def _patch_module(mod_name, *, strict=False):
             try:
                 chat_id = str(chat_id_value or "")
                 user_id = str(user_id_value or "")
-                _validate_staging_actor(chat_id, user_id)
+                if not live:
+                    _validate_staging_actor(chat_id, user_id)
                 result = await asyncio.to_thread(
                     _controller_from_environment().handle_manual_message,
                     text,
@@ -604,6 +625,9 @@ def _patch_module(mod_name, *, strict=False):
                     _LOG.info("Lekza text fallback original=false")
                     return
             except Exception as exc:
+                if live:
+                    _LOG.warning("Live accounting handler stopped before fallback")
+                    return
                 error_type = type(exc).__name__
                 if not error_type.isidentifier():
                     error_type = "Exception"
