@@ -1,5 +1,25 @@
 # Current State
 
+## Staging checks on 2026-12-17
+
+Six runtime files from 13bb96a were installed after both SQLite backups
+passed integrity checks. The two books were unchanged and the signed
+snapshot was accepted. Isolated daily, Sunday, month-end, missed-day and
+cutoff race runs passed with replay suppression. Telegram reconnected
+after restart and the expense shortcut returned the intended company.
+The WebUI logged a handler startup timeout. The terminal and workspace
+were accessible again. In Telegram Web, the monthly expense agreed with
+the signed Dashboard. The company filters isolated the confirmed row and
+the combined view counted it once. All three schedules were enabled.
+Check the scheduled delivery and native Telegram separately.
+
+The separate Personal grant can now read both pilot books and the existing
+Drive resources after Picker selection. Both folders allow uploads. The
+temporary Picker key was removed. SQLite, the two books and the original
+app's private Drive tag agreed. The new app cannot see the original tag.
+Staging still runs the existing grant. Verify the file binding again
+before enabling the new grant. Production is unchanged.
+
 ## Staging reconciliation on 2026-12-16
 
 The daily job scheduled at 21:00 Bangkok was delivered once at 21:01.

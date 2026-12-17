@@ -29,6 +29,32 @@ CLIENT_ID_ENV = "LEKZA_GOOGLE_CLIENT_ID"
 CLIENT_SECRET_ENV = "LEKZA_GOOGLE_CLIENT_SECRET"
 REFRESH_TOKEN_ENV = "LEKZA_GOOGLE_REFRESH_TOKEN"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
+STAGING_ROOT = Path("/data/lekza-staging")
+
+
+def _staging_grant(env):
+    """An atomic change of grant must never mix old and new OAuth fields."""
+    if env.get("LEKZA_RUNTIME_ENV") != "staging":
+        return None
+    path = STAGING_ROOT / "state/google-personal.json"
+    if not path.exists() and not path.is_symlink():
+        return None
+    try:
+        if (env["LEKZA_STAGING_DATA_ROOT"] != str(STAGING_ROOT)
+                or path.resolve(strict=True) != path or not path.is_file()
+                or (os.name == "posix" and (path.stat().st_mode & 0o077 or path.stat().st_uid != os.geteuid()))):
+            raise ValueError
+        grant = json.loads(path.read_text(encoding="utf-8"))
+        if (not grant["bot"].isdecimal() or grant["bot"] != env["LEKZA_STAGING_TELEGRAM_BOT_IDS"]
+                or grant["bot"] != env["TELEGRAM_BOT_TOKEN"].partition(":")[0]
+                or grant["sheet"] != env[SPREADSHEET_ENV]):
+            raise ValueError
+        values = tuple(grant[k] for k in ("client_id", "client_secret", "refresh_token"))
+        if all(isinstance(v, str) and v.strip() for v in values):
+            return values
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        pass
+    raise ValueError("Invalid Staging Google grant")
 
 TRANSACTIONS_SCHEMA = (
     "transaction_id", "reference_no", "date", "payer", "payee",
@@ -131,6 +157,9 @@ class RefreshingTokenProvider:
     @classmethod
     def from_environment(cls, environ=None, *, session=None, timeout=10):
         environment = os.environ if environ is None else environ
+        personal = _staging_grant(environment)
+        if personal:
+            return cls(*personal, session=session, timeout=timeout)
         legacy = str(environment.get(ACCESS_TOKEN_ENV) or "").strip()
         credentials = tuple(str(environment.get(name) or "").strip() for name in (
             CLIENT_ID_ENV, CLIENT_SECRET_ENV, REFRESH_TOKEN_ENV

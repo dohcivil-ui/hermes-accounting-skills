@@ -1,5 +1,17 @@
 # Architecture
 
+## Staging Google grant
+
+The Staging adapter supports one optional owner-only file at
+/data/lekza-staging/state/google-personal.json. It binds the complete
+client and refresh credential to the Staging bot and configured base sheet.
+Production ignores this file. A present but invalid file blocks fallback.
+Keep the original environment unchanged until verification. Check both
+pilot books, Drive parents and private transaction tags before activating
+the file with an atomic rename. Restart the Staging gateway so cached
+clients take the new grant. To roll back, move only the grant out of this
+path and restart Staging. Never copy grants into the workspace or Git.
+
 ## Single-company release candidate
 
 The live path is opt-in. It has not been installed by merging or building

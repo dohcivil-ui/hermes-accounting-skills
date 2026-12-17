@@ -239,6 +239,28 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             self.adapters.RefreshingTokenProvider.from_environment(environment)
 
+    def test_staging_grant_is_atomic_and_never_used_in_production(self):
+        root = Path(self.temp_dir.name).resolve()
+        self.adapters.STAGING_ROOT = root
+        path = root / "state/google-personal.json"
+        path.parent.mkdir()
+        env = dict(LEKZA_RUNTIME_ENV="staging", LEKZA_STAGING_DATA_ROOT=str(root),
+                   LEKZA_ACCOUNTING_SPREADSHEET_ID="qa", TELEGRAM_BOT_TOKEN="11:mock",
+                   LEKZA_STAGING_TELEGRAM_BOT_IDS="11", LEKZA_GOOGLE_ACCESS_TOKEN="old")
+        build = self.adapters.RefreshingTokenProvider.from_environment
+        self.assertEqual(build(env)(), "old")
+        grant = dict(bot="11", sheet="qa", client_id="id", client_secret="test", refresh_token="new")
+        path.write_text(json.dumps(grant))
+        path.chmod(0o600)
+        self.assertEqual(build(env, session=object())._refresh_token, "new")
+        self.assertEqual(build(dict(env, LEKZA_RUNTIME_ENV="production"))(), "old")
+        for invalid in (dict(grant, bot="22"),dict(grant, sheet="wrong"),dict(grant, client_id=""),{}):
+            path.write_text(json.dumps(invalid))
+            with self.assertRaisesRegex(ValueError,"Invalid Staging Google grant"):
+                build(env)
+        path.unlink()
+        self.assertEqual(build(env)(), "old")
+
     def test_oauth_refresh_failure_and_timeout_fail_closed_without_secret_leakage(self):
         secret = "synthetic-client-secret"
         class FailedSession:
