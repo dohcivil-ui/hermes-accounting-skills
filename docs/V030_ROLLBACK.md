@@ -6,8 +6,7 @@ Reviewed 17 December 2026, Bangkok time. No Production changes were made.
 
 - The last deployed baseline is recorded as v0.2.0. Its annotated tag and
   the published prerelease v0.2.0-rc.12 both resolve to main commit
-  `27f5480e26b3fc274d7fd5e5dfa063e8fcde482d`. There was no published stable
-  GitHub Release named v0.2.0. The latest stable listing, v0.1.0, lacks
+  `27f5480e26b3fc274d7fd5e5dfa063e8fcde482d`. The previous stable v0.1.0 lacks
   the transaction store and scheduled ledger. Do not deploy it over these data.
 - The read-only Production inventory covered all 22 tracked runtime paths
   under the three accounting-related plugins and accounting skills. All 21
@@ -22,12 +21,12 @@ Reviewed 17 December 2026, Bangkok time. No Production changes were made.
   reconstructed and matched against the full deployed file digest. Keep
   it outside the release archive. Do not overlay it on tagged code.
   Neither live company configuration nor a live data root was active.
-- Before deploying, obtain a policy-compliant fallback. The recommended path
-  is a separately approved stable v0.2.0 Release at the existing tag.
-  Do not move the tag, silently promote
-  a prerelease, or infer approval from approval of v0.3.0. Record the actual
-  previous Release URL, commit, artifact hash and recovery owner in release notes.
-- The prepared recovery archive contains only the tagged runtime files.
+- With separate owner approval, the [stable v0.2.0 Release](https://github.com/dohcivil-ui/hermes-accounting-skills/releases/tag/v0.2.0)
+  was published at 17:50 Bangkok time from the unchanged tag. The prerelease
+  remains separate. The downloaded ZIP passed CRC and SHA-256 verification.
+  All 22 files matched both the manifest and the tagged Git blobs byte for byte.
+  Record this URL, commit, artifact hash and recovery owner in the next release notes.
+- The recovery archive `lekza-runtime-v0.2.0-27f5480.zip` contains only the tagged runtime files.
   Extract it into a new empty directory and verify all 22 paths with the
   per-file manifest. Reject missing, modified or additional runtime files.
   Never unpack over the active installation. The archive SHA-256 is

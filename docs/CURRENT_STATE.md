@@ -12,8 +12,9 @@ This does not verify a native phone session.
 
 The [rollback review](V030_ROLLBACK.md) records the read-only inventory,
 the reviewed duplicate-lock reminder, the verified recovery archive and
-the synthetic SQLite drill. Production remains unchanged. The release
-record for the existing fallback tag requires separate owner approval.
+the synthetic SQLite drill. Production remains unchanged. The owner approved
+the [stable v0.2.0 fallback](https://github.com/dohcivil-ui/hermes-accounting-skills/releases/tag/v0.2.0).
+All 22 files downloaded from the release matched the existing tag.
 
 ## Staging checks on 2026-12-17
 
