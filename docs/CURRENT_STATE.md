@@ -16,9 +16,19 @@ Check the scheduled delivery and native Telegram separately.
 The separate Personal grant can now read both pilot books and the existing
 Drive resources after Picker selection. Both folders allow uploads. The
 temporary Picker key was removed. SQLite, the two books and the original
-app's private Drive tag agreed. The new app cannot see the original tag.
-Staging still runs the existing grant. Verify the file binding again
-before enabling the new grant. Production is unchanged.
+app's private Drive tag agreed. The Personal app received the matching
+private tag only for the confirmed file after identity and parent checks.
+Unmatched files were left alone.
+
+Staging now uses the Personal grant with the adapter from 482851e.
+After restart, the scheduled reader refreshed the grant and read both
+books. The isolated replay, missed-day, cutoff, PDF and reconciliation
+checks passed again. The WebUI logged another handler startup timeout,
+but the Telegram expense shortcut returned a fresh reply. Reopening an
+expired Mini App session through Dashboard restored access. A signed
+export at 16:55 Bangkok matched the reply and isolated the two companies.
+The actual 21:00 delivery and native mobile check remain open.
+Production is unchanged.
 
 ## Staging reconciliation on 2026-12-16
 
