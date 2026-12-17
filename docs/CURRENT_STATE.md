@@ -11,8 +11,9 @@ Dashboard remained separate and agreed with the bot after the update.
 This does not verify a native phone session.
 
 The [rollback review](V030_ROLLBACK.md) records the read-only inventory,
-the single differing instruction, the synthetic SQLite drill and the
-previous stable Release gap. No Production runtime was changed.
+the reviewed duplicate-lock reminder, the verified recovery archive and
+the synthetic SQLite drill. Production remains unchanged. The release
+record for the existing fallback tag requires separate owner approval.
 
 ## Staging checks on 2026-12-17
 

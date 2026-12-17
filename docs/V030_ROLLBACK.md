@@ -14,15 +14,28 @@ Reviewed 17 December 2026, Bangkok time. No Production changes were made.
   other files matched the tag after CRLF normalization. Only line 32 of
   `skills/accounting/process-slip-pipeline/SKILL.md` differed. It addresses
   duplicate references. Replacing the line in memory reproduced the tag hash.
-  Retain the deployed copy privately and review its behavior before cutover.
+  The extra instruction requires respecting duplicate locks and forbids
+  processing or saving handled events again. The candidate now says this
+  explicitly. The existing tag keeps its original wording. Both runtimes
+  passed replay before OCR, duplicate reference before Drive, identical
+  input and concurrent single-row Sheets tests. A private review copy was
+  reconstructed and matched against the full deployed file digest. Keep
+  it outside the release archive. Do not overlay it on tagged code.
   Neither live company configuration nor a live data root was active.
 - Before deploying, obtain a policy-compliant fallback. The recommended path
-  is a separately approved stable v0.2.0 Release at the existing tag, after
-  reviewing the instruction difference. Do not move the tag, silently promote
+  is a separately approved stable v0.2.0 Release at the existing tag.
+  Do not move the tag, silently promote
   a prerelease, or infer approval from approval of v0.3.0. Record the actual
   previous Release URL, commit, artifact hash and recovery owner in release notes.
-- The unchanged v0.2.0 tests passed 256 with one opt-in live write skipped
-  inside a disposable repository. A plain archive lacked the Git marker
+- The prepared recovery archive contains only the tagged runtime files.
+  Extract it into a new empty directory and verify all 22 paths with the
+  per-file manifest. Reject missing, modified or additional runtime files.
+  Never unpack over the active installation. The archive SHA-256 is
+  `c95a798be6e4dbfaa0a1cbad9a5246d72a7c28864017b8b6de11dd145590a7da`.
+  The SHA-256 of `SHA256SUMS` is
+  `fb961c44b156136d705a59cdbef0e0e8b745d871c8cd98949470a2a78363d947`.
+- Three clean runs of the unchanged v0.2.0 suite each passed 256 tests
+  with one opt-in Google write skipped. A plain archive lacked the Git marker
   required by the checkout-path guard test. The candidate and prior SQLite
   stores opened an isolated copy containing pre- and post-change records.
   WAL backup integrity, reference and image uniqueness, retained company and

@@ -16,6 +16,7 @@ metadata:
 - Bridge normalize ผลเดิมและส่งเข้า `accounting-transaction-buttons` เพื่อสร้าง/กู้คืน durable transaction และแสดงปุ่ม; เมื่อ handoff สำเร็จจะข้ามบทสนทนา Agent สำหรับภาพนั้น
 - ใช้ [accounting-button-flow](../accounting-button-flow/SKILL.md) สำหรับขอบเขตปุ่ม state และการยืนยัน ห้ามสร้าง wizard หรือ pending ซ้อน
 - ห้ามใช้ Vision หรือเรียก OCR ซ้ำเมื่อมีผล AksonOCR แล้ว
+- เคารพล็อกกันสลิปซ้ำ หากระบบจัดการเหตุการณ์นั้นแล้ว ห้ามประมวลผลหรือบันทึกซ้ำ ให้ตรวจสถานะรายการเดิมก่อนเสมอ
 
 CLI adapter เดิมอยู่ที่ `/data/skills/accounting/process-slip-pipeline/scripts/process_slip.py` และใช้ `https://backend.aksonocr.com/api/v2/upload` ผ่าน `AKSONOCR_API_KEY`; ไม่ใช่ fallback ที่ Agent เรียกซ้ำเมื่อ Telegram handoff ล้มเหลว
 
