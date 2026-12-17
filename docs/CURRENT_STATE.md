@@ -1,5 +1,19 @@
 # Current State
 
+## Mobile layout and rollback checks on 2026-12-17
+
+Telegram Staging viewer v6 uses the QA fixture date consistently for
+the header and all period filters. The normal viewer retains Bangkok time.
+The isolated viewer passed width checks at 360, 390 and 430 CSS pixels.
+Telegram Web showed the two confirmed QA rows, the correction history,
+the closed job amounts and zero in the original company. The normal
+Dashboard remained separate and agreed with the bot after the update.
+This does not verify a native phone session.
+
+The [rollback review](V030_ROLLBACK.md) records the read-only inventory,
+the single differing instruction, the synthetic SQLite drill and the
+previous stable Release gap. No Production runtime was changed.
+
 ## Staging checks on 2026-12-17
 
 Six runtime files from 13bb96a were installed after both SQLite backups

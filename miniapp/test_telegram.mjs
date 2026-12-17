@@ -113,6 +113,26 @@ test('six shortcuts use the authenticated snapshot without posting to chat',asyn
  assert.equal(requests,1)
 })
 
+test('QA totals use the fixture date while the normal dashboard uses the Bangkok date',async()=>{
+ const scripts=['ledger','app'].map(n=>readFileSync(new URL('./web/'+n+'.js',import.meta.url),'utf8'))
+ for(const qa of [true,false]){
+   const main={},nodes={main,nav:{},aside:{},'meta[name="lekza-api"]':{}}
+   const document={body:{classList:{add(){},remove(){}}},addEventListener(){},querySelector:s=>nodes[s]}
+   const window={addEventListener(){},scrollTo(){},Telegram:{WebApp:{initData:'synthetic',ready(){}}}}
+   const snapshot={scope:qa?'qa-v1':'pilot-v1',stamp:1,names:{a:'Site A'},companies:{x:'Alpha'},
+     parent:{a:'x'},rows:[{id:'1',ref:'LK-00000001',project:'a',type:'income',category:'installment',
+       date:'2026-12-16',confirmed:true,amount:6000000}]}
+   const ctx={window,document,location:{search:qa?'?qa=1':''},URLSearchParams,
+     fetch:async()=>({ok:true,status:200,json:async()=>snapshot})}
+   runInNewContext(scripts.join("\nLedger.today=()=>'2027-01-01'\n"),ctx)
+   await new Promise(resolve=>setImmediate(resolve))
+   for(const period of ['today','week','month']){
+     const html=runInNewContext(`period='${period}'; dashboard(true)`,ctx)
+     assert.ok(html.includes('ยืนยันแล้ว '+(qa?1:0)+' รายการ'),String(qa)+' '+period)
+   }
+ }
+})
+
 test('corrected slip, masked history and close totals in Telegram view',async()=>{
  const main={},dialog={showModal(){},close(){}}
  const nodes={main,aside:{},nav:{},dialog,'meta[name="lekza-api"]':{}}

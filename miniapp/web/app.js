@@ -173,7 +173,7 @@ function sendJob(op,id){
   }catch(err){$('#jobHint').textContent=err.message}
 }
 function dashboard(summaryOnly=false){
-  const list=getRows(), subset=Ledger.range(list,period), total=Ledger.totals(subset)
+  const list=getRows(), subset=Ledger.range(list,period,now()), total=Ledger.totals(subset)
   const pending=list.filter(r=>!r.confirmed).length
   return `<div class="toolbar"><div class="switch">${Object.entries({today:'วันนี้',week:'7 วัน',month:'เดือน'}).map(([k,v])=>button('period:'+k,v,k===period?'active':'')).join('')}</div>
    <small>${icon('check')} ยืนยันแล้ว ${total.count} รายการ</small></div>

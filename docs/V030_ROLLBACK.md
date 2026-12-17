@@ -1,0 +1,73 @@
+# Lekza v0.3.0 cutover and rollback review
+
+Reviewed 17 December 2026, Bangkok time. No Production changes were made.
+
+## Evidence and decision
+
+- The last deployed baseline is recorded as v0.2.0. Its annotated tag and
+  the published prerelease v0.2.0-rc.12 both resolve to main commit
+  `27f5480e26b3fc274d7fd5e5dfa063e8fcde482d`. There was no published stable
+  GitHub Release named v0.2.0. The latest stable listing, v0.1.0, lacks
+  the transaction store and scheduled ledger. Do not deploy it over these data.
+- The read-only Production inventory covered all 22 tracked runtime paths
+  under the three accounting-related plugins and accounting skills. All 21
+  other files matched the tag after CRLF normalization. Only line 32 of
+  `skills/accounting/process-slip-pipeline/SKILL.md` differed. It addresses
+  duplicate references. Replacing the line in memory reproduced the tag hash.
+  Retain the deployed copy privately and review its behavior before cutover.
+  Neither live company configuration nor a live data root was active.
+- Before deploying, obtain a policy-compliant fallback. The recommended path
+  is a separately approved stable v0.2.0 Release at the existing tag, after
+  reviewing the instruction difference. Do not move the tag, silently promote
+  a prerelease, or infer approval from approval of v0.3.0. Record the actual
+  previous Release URL, commit, artifact hash and recovery owner in release notes.
+- The unchanged v0.2.0 tests passed 256 with one opt-in live write skipped
+  inside a disposable repository. A plain archive lacked the Git marker
+  required by the checkout-path guard test. The candidate and prior SQLite
+  stores opened an isolated copy containing pre- and post-change records.
+  WAL backup integrity, reference and image uniqueness, retained company and
+  project fields, delivered replay suppression, an uncertain send and daily
+  ID preservation passed. A pre-change snapshot alone dropped the later row.
+  This establishes storage compatibility only. Legacy reporting does not
+  implement scoped corrections or multi-book routing.
+
+## Before switching the bot
+
+1. Verify the approved tag on main, the separate fallback Release, private
+   owner, bot identity, TSK tenant, destination, book, Drive parent and OAuth
+   refresh. Verify the dedicated viewer, origin, signing key and owner proof.
+   Reject QA, pilot signatures and other accounts. Never reuse pilot credentials.
+2. Inventory the old code, protected configuration, gateway, menu, webhook
+   or polling mode, report schedules, delivery destination and viewer version.
+   Record hashes, paths, permissions and time privately. Keep the old service
+   available for recovery. Confirm its Google access independently.
+3. Pause intake, scheduled sends and publishing. Drain writers, settle pending
+   corrections and investigate uncertain external sends. Capture SQLite online
+   backups of both state and delivery databases with integrity checks. Preserve
+   Sheets, Drive file bindings, correction history and source images. Match
+   IDs both ways, confirmed totals and delivery keys. Test restoration off-host.
+4. Start only one consumer. Confirm owner-only access, TSK filters, a read-only
+   balance query, latest signed snapshot and next Bangkok report slots. Keep
+   writes closed on any discrepancy. Record smoke results and time.
+
+## Recovery
+
+1. On wrong ownership, duplicate posting, failed reconciliation, failed refresh
+   or an unusable bot, stop the new consumer, writers, publisher and schedules.
+   Preserve the failure state and take fresh verified backups before any restore.
+2. For a viewer-only failure, disable its menu and sync or restore its own
+   previous compatible version. Keep the audience and owner checks intact.
+   Staging viewer v5 is a fallback only for the Staging viewer.
+3. For a runtime failure, restore the approved previous stable tagged artifact
+   and its matching protected configuration, menus and disabled schedule state.
+   Leave the live ledger and files intact. Never attach the pilot book, copy
+   a WAL database as a bare file or overwrite post-cutover rows with old data.
+4. If any writes occurred, reconcile the delta and audit records on a copy
+   first. Check file ID, parent and private tags, project, company, amount,
+   transaction state and confirmed counts against Sheets. Preserve sent and
+   unknown delivery keys. Do not replay unknown sends. Keep the accounting
+   path paused if the previous runtime cannot safely represent a change.
+5. Recheck identity, access denial, balances, duplicate guards, snapshot time
+   and scheduled delivery state. Restore only previously enabled jobs after
+   validating destinations. Record version, timestamps, data checks, smoke
+   results, unresolved differences and the decision to reopen or remain paused.
