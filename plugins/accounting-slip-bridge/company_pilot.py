@@ -70,6 +70,10 @@ def live_config(env):
     check(book["sheet"] == env["LEKZA_ACCOUNTING_SPREADSHEET_ID"] and book["sheet"])
     check(book["folder"] == env["LEKZA_SLIP_FOLDER_ID"] and book["folder"])
     validate_names(data, live=True)
+    # A watched account must never also identify the writable book.
+    watched = {party_key(s) for s in data["watch_names"]}
+    check(not watched.intersection(party_key(s) for s in (
+        "TSK", book["name"], *book.get("aliases", []), *book.get("bank_names", []))))
     for key, filename in (("LEKZA_TRANSACTION_STATE_DB", "transactions.db"),
                           ("LEKZA_REPORT_LEDGER_DB", "deliveries.db")):
         db = LIVE_ROOT / "state" / filename
@@ -568,7 +572,6 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                     if "กลับ" in button["label"]:
                         button["label"] = "✏️ แก้ไขกิจการและรายการ"
             if r["current_state"] == "confirmed":
-                prompt["text"] += "\nโครงการ · " + r["project"]
                 prompt["text"] += "\nLK-" + hashlib.sha256(transaction_id.encode()).hexdigest()[:8]
                 with closing(sqlite3.connect(flow._store.path.as_uri()+"?mode=ro", uri=True)) as db:
                     if db.execute("SELECT 1 FROM sqlite_master WHERE name='ocr_ingress'").fetchone():

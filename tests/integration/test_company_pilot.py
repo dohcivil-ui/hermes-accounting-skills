@@ -49,6 +49,20 @@ class PilotTests(unittest.TestCase):
             for payer,payee in (("Alpha","Beta"),("Beta","Alpha"),("shop","Beta")):
                 self.assertTrue(routes.on_hold(data,dict(payer=payer,payee=payee)))
             self.assertFalse(routes.on_hold(data,dict(payer="Alpha",payee="shop")))
+            bound = json.loads(json.dumps(data))
+            bound["books"]["TSK"]["bank_names"] = ["ALPHAENGIN"]
+            path.write_text(json.dumps(bound))
+            active = routes.config(env)
+            for field, direction in (("payer", "expense"), ("payee", "income")):
+                proposal = routes.review_proposal(active["books"], {field: "Alpha Engin."}, "", [])
+                self.assertEqual(("TSK", direction), (proposal["company_id"], proposal["transaction_type"]))
+            self.assertFalse(routes.review_proposal(active["books"], {"payer": "ALPHAENGIN2"}, "", []))
+            self.assertTrue(routes.on_hold(active, dict(payer="ALPHAENGIN", payee="Beta")))
+            self.assertTrue(routes.on_hold(active, dict(payer="Alpha", payee="ALPHAENGIN")))
+            bound["watch_names"].append("Alpha-Engin")
+            path.write_text(json.dumps(bound))
+            with self.assertRaises(ValueError):
+                routes.config(env)
             for key in ("watch_names", "aliases", "bank_names"):
                 for bad in ("Beta", {"Beta": True}, [None], ["หจก."], [""], [] if key=="watch_names" else 33):
                     broken = json.loads(json.dumps(data))
@@ -110,6 +124,25 @@ class PilotTests(unittest.TestCase):
         self.file.write_bytes(b'\xff\xd8\xff\xe0other')
         with self.assertRaises(flow.DuplicateReferenceError):
             self.begin('Beta | โครงการ อื่น | ค่าแรง', ref='slip-0')
+
+    def test_receipt_after_confirmation_is_scoped_and_exact(self):
+        with patch.dict(BOOKS["PILOT-01"], bank_names=["ALPHAENGIN"]):
+            tx = self.begin(payer="Alpha Engin", payee="Test Vendor", amount="12345.60",
+                            note="ค่าแรง โครงการ งานตัวอย่าง")
+            row = self.flow.get_transaction(tx, **self.actor)
+            self.assertEqual(row["current_state"], "waiting_review")
+            self.assertFalse(row.get("sheets_row_identity"))
+            self.assertNotIn("บันทึกรายการสำเร็จ", self.ctrl.render(tx, **self.actor)["text"])
+            with patch.object(self.flow, "get_transaction", return_value=dict(row, current_state="confirmed")):
+                receipt = self.ctrl.render(tx, **self.actor)["text"]
+            for value in ("กิจการ · Alpha", "บันทึกรายการสำเร็จ", "รายจ่าย 12,345.60 บาท",
+                          "วันที่รายการ · 2026-12-16", "โครงการ · งานตัวอย่าง", "หมวด · ค่าแรง",
+                          "LK-" + hashlib.sha256(tx.encode()).hexdigest()[:8]):
+                self.assertEqual(receipt.count(value), 1)
+            self.assertNotIn("Test Vendor", receipt)
+            self.assertNotIn(row["reference_no"], receipt)
+            income = dict(row, current_state="confirmed", transaction_type="income", category="installment")
+            self.assertIn("รายรับ 12,345.60 บาท", wiring.TelegramTransactionController._prompt_text(income))
 
     def test_confirm_during_correction_keeps_review_or_retry(self):
         tx = self.begin('Alpha | โครงการ ถนน A | ค่าวัสดุ')
