@@ -33,6 +33,18 @@ class ExportTests(unittest.TestCase):
         self.assertNotIn('private', json.dumps(result))
         self.assertEqual([100], [item['amount'] for item in result['rows']])
 
+    def test_empty_second_book_rejects_foreign_projects_and_receipts(self):
+        project = dict(project_id="TRM-a", company_id="TRM", company_name="Beta", job_name="General")
+        second = dict(live=True, company="TRM")
+        result = summarize([project], [], {}, Reporting, **second)
+        self.assertEqual(result["rows"], [])
+        self.assertEqual(result["companies"], {"TRM": "Beta"})
+        for foreign in (dict(project, company_id="TSK"), dict(project, project_id="TSK-a")):
+            with self.assertRaises(ValueError):
+                summarize([foreign], [], {}, Reporting, **second)
+        with self.assertRaises(ValueError):
+            summarize([project], [self.row], self.ids, Reporting, **second)
+
     def test_live_view_rejects_pilot_books_and_mixed_snapshots(self):
         projects = [dict(project_id="TSK-a", company_id="TSK", company_name="Alpha", job_name="A")]
         row = dict(self.row, project_id="TSK-a", company_id="TSK")

@@ -273,7 +273,7 @@ def _pilot_date_evidence(result, mappings):
 
 def _company_dates():
     return os.environ.get("LEKZA_RUNTIME_ENV") == "staging" or (
-        os.environ.get("LEKZA_RUNTIME_ENV") == "production" and os.environ.get("LEKZA_LIVE_COMPANY") == "TSK")
+        os.environ.get("LEKZA_RUNTIME_ENV") == "production" and os.environ.get("LEKZA_LIVE_COMPANY") in ("TSK", "TRM"))
 
 
 def _structured_date(ocr_result):

@@ -295,7 +295,12 @@ def _menu_summary(action, now):
     )
     reporting = _load_runtime_module("scheduled_reporting", scripts / "scheduled_reporting.py")
     projects, rows = query.build_reader().read()
-    expected = {"TSK"} if _live_company() else {"PILOT-01", "PILOT-02"}
+    expected = {"PILOT-01", "PILOT-02"}
+    if _live_company():
+        company = os.environ.get("LEKZA_LIVE_COMPANY")
+        if company not in ("TSK", "TRM") or company != os.environ.get("LEKZA_TENANT_ID"):
+            raise ValueError("Company binding unavailable")
+        expected = {company}
     if {p.get("company_id") for p in projects} != expected:
         raise ValueError("Company books unavailable")
     period = reporting.current_month_period(now)

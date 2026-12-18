@@ -40,6 +40,19 @@ class PilotTests(unittest.TestCase):
                    LEKZA_SLIP_FOLDER_ID="folder-a", LEKZA_TRANSACTION_STATE_DB=str(state/"transactions.db"),
                    LEKZA_REPORT_LEDGER_DB=str(state/"deliveries.db"))
         with patch.object(routes,"LIVE_ROOT",root):
+            trm = dict(env, LEKZA_LIVE_COMPANY="TRM", LEKZA_TENANT_ID="TRM",
+                       LEKZA_ACCOUNTING_SPREADSHEET_ID="sheet-b", LEKZA_SLIP_FOLDER_ID="folder-b")
+            second = dict(data, books={"TRM": BOOKS["PILOT-02"]}, watch_names=["Alpha"])
+            path.write_text(json.dumps(second))
+            self.assertEqual(routes.config(trm), second)
+            self.assertTrue(routes.on_hold(second, dict(payer="Alpha", payee="Beta")))
+            for key in ("LEKZA_LIVE_COMPANY", "LEKZA_TENANT_ID",
+                        "LEKZA_ACCOUNTING_SPREADSHEET_ID", "LEKZA_SLIP_FOLDER_ID"):
+                with self.assertRaises(ValueError):
+                    routes.config({**trm, key: env[key]})
+            path.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                routes.config(trm)
             self.assertEqual(routes.config(env),data)
             for key in ("LEKZA_REPORT_TELEGRAM_CHAT_ID","TELEGRAM_ALLOWED_USERS",
                         "LEKZA_SLIP_FOLDER_ID","LEKZA_ACCOUNTING_SPREADSHEET_ID",

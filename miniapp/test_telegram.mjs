@@ -87,6 +87,12 @@ test('isolated live build refuses pilot keys, QA and mixed-company data', async 
    return response.status
  }
  assert.equal(await post('live-v1',{TSK:'Alpha'}),200)
+ const separate={...runtime,LIVE_COMPANY:'TRM'}
+ assert.equal(await post('live-v1',{TRM:'Beta'},separate),200)
+ assert.equal(await post('live-v1',{TSK:'Alpha'},separate),403)
+ assert.equal(await post('live-v1',{TRM:'Beta'},runtime),403)
+ assert.equal(await post('live-v1',{TRM:'Beta',TSK:'Alpha'},separate),403)
+ assert.equal(await post('live-v1',{other:'Beta'},{...runtime,LIVE_COMPANY:'other'}),403)
  assert.equal(await post('live-v1',{TSK:'Alpha'},env),403)
  assert.equal(await post('live-v1',{TSK:'Alpha',other:'Beta'}),403)
  assert.equal(await post('pilot-v1',{TSK:'Alpha'}),403)

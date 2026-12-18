@@ -56,24 +56,25 @@ def validate_names(settings, *, live=False):
 
 def live_config(env):
     """Dedicated owner, fresh state and one writable company. No pilot defaults."""
-    check(env["LEKZA_RUNTIME_ENV"] == "production" and env["LEKZA_LIVE_COMPANY"] == "TSK")
+    company = env["LEKZA_LIVE_COMPANY"]
+    check(env["LEKZA_RUNTIME_ENV"] == "production" and company in ("TSK", "TRM"))
     path = LIVE_ROOT / "state/company-books.json"
     check(path.resolve(strict=True) == path)
     data = json.loads(path.read_text(encoding="utf8"))
-    check(data["scope"] == "live-v1" and set(data["books"]) == {"TSK"})
-    book = data["books"]["TSK"]
+    check(data["scope"] == "live-v1" and set(data["books"]) == {company})
+    book = data["books"][company]
     check(data["owner"].isdecimal() and data["owner"] == env["LEKZA_REPORT_TELEGRAM_CHAT_ID"]
           == env["LEKZA_REPORT_TELEGRAM_USER_IDS"] == env["TELEGRAM_ALLOWED_USERS"])
     check(data["bot"].isdecimal() and data["bot"] == env["TELEGRAM_BOT_TOKEN"].split(":")[0]
           and env["TELEGRAM_BOT_TOKEN"] == env["LEKZA_REPORT_TELEGRAM_BOT_TOKEN"])
-    check(not env.get("LEKZA_REPORT_TELEGRAM_THREAD_ID") and env["LEKZA_TENANT_ID"] == "TSK")
+    check(not env.get("LEKZA_REPORT_TELEGRAM_THREAD_ID") and env["LEKZA_TENANT_ID"] == company)
     check(book["sheet"] == env["LEKZA_ACCOUNTING_SPREADSHEET_ID"] and book["sheet"])
     check(book["folder"] == env["LEKZA_SLIP_FOLDER_ID"] and book["folder"])
     validate_names(data, live=True)
     # A watched account must never also identify the writable book.
     watched = {party_key(s) for s in data["watch_names"]}
     check(not watched.intersection(party_key(s) for s in (
-        "TSK", book["name"], *book.get("aliases", []), *book.get("bank_names", []))))
+        company, book["name"], *book.get("aliases", []), *book.get("bank_names", []))))
     for key, filename in (("LEKZA_TRANSACTION_STATE_DB", "transactions.db"),
                           ("LEKZA_REPORT_LEDGER_DB", "deliveries.db")):
         db = LIVE_ROOT / "state" / filename
@@ -125,7 +126,8 @@ def confirmed_index(conn, owner, company=None):
     for tid, co, pid, raw, direction, category in conn.execute("""
             SELECT transaction_id, company_id, project_id, ocr_fields_json, transaction_type, category
             FROM transaction_state WHERE telegram_user_id=? AND chat_id=? AND current_state='confirmed'
-            AND (company_id IS NOT NULL OR project_id LIKE 'PILOT-%' OR project_id LIKE 'TSK-%')""",
+            AND (company_id IS NOT NULL OR project_id LIKE 'PILOT-%'
+                 OR project_id LIKE 'TSK-%' OR project_id LIKE 'TRM-%')""",
             (owner, owner)):
         check(co and pid and pid.startswith(co + "-"))
         if company is not None and co != company:
