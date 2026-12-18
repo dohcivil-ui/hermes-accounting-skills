@@ -20,9 +20,10 @@ def guard(value):
         raise ValueError("staging export rejected")
 
 
-def summarize(projects, transactions, owned, reporting, *, live=False):
+def summarize(projects, transactions, owned, reporting, *, live=False, company="TSK"):
     companies = {p["company_id"]: p["company_name"] for p in projects}
-    guard(set(companies) == ({"TSK"} if live else {"PILOT-01", "PILOT-02"}))
+    guard(not live or company in ("TSK", "TRM"))
+    guard(set(companies) == ({company} if live else {"PILOT-01", "PILOT-02"}))
     names = {p["project_id"]: p["job_name"] for p in projects}
     parent = {p["project_id"]: p["company_id"] for p in projects}
     guard(len(names) == len(projects) and all(k.startswith(v + "-") for k,v in parent.items()))
@@ -110,8 +111,10 @@ def _publish(payload, signing_key):
 def sync(settings=None):
     e = os.environ
     if e.get("LEKZA_RUNTIME_ENV") == "production":
-        guard(e.get("LEKZA_LIVE_COMPANY") == "TSK" and settings and settings.get("scope") == "live-v1")
-        guard(set(settings["books"]) == {"TSK"} and settings["owner"] == e["LEKZA_REPORT_TELEGRAM_CHAT_ID"])
+        company = e.get("LEKZA_LIVE_COMPANY")
+        guard(company in ("TSK", "TRM") and company == e.get("LEKZA_TENANT_ID"))
+        guard(settings and settings.get("scope") == "live-v1")
+        guard(set(settings["books"]) == {company} and settings["owner"] == e["LEKZA_REPORT_TELEGRAM_CHAT_ID"])
         guard(settings["bot"] == e["TELEGRAM_BOT_TOKEN"].split(":")[0])
         return _export(settings, Path("/data/lekza-live"), settings["owner"], live=True)
     root = Path("/data/lekza-staging")
@@ -155,7 +158,9 @@ def _collect(settings, db, uid):
         owned = company_pilot.confirmed_index(conn, uid)
         history = {r[0] for r in conn.execute("SELECT DISTINCT project_id FROM transaction_state")}
     history.update(t["project_id"] for t in tx)
-    payload = summarize(projects, tx, owned, q._reporting_module(), live=settings.get("scope") == "live-v1")
+    live = settings.get("scope") == "live-v1"
+    payload = summarize(projects, tx, owned, q._reporting_module(), live=live,
+                        company=next(iter(settings["books"])) if live else None)
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
         add_changes(payload, conn, uid, history)
     add_jobs(payload, reader, settings, history, project_jobs)

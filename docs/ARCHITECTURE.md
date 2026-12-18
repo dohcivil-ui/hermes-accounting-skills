@@ -20,17 +20,20 @@ controller. A live state directory or LEKZA_LIVE_COMPANY requests company
 routing. Invalid owner, bot, ledger or book bindings stop the operation.
 Keep the live bot private to its one Telegram owner at the gateway too.
 
-Use a separate deployment, database, signing key and viewer for the TSK
-book. Never copy the pilot state or its credentials into Production.
+Each deployment serves exactly one book (TSK or TRM). Isolate the bot,
+Google grant, folder, spreadsheet, database, signing key, viewer database
+and scheduler in separate deployments. Never copy another book's state
+or its credentials. Mount a fresh /data volume per container.
 The live state directory is /data/lekza-live/state. Its company-books.json
 has scope live-v1, bot, owner, owner_check, watch_names and a books mapping
-with only TSK. The watched names identify the other company's bank aliases
+with only the selected company. The watched names identify the other company's bank aliases
 for manual review and do not authorize opening its book. Use a nonempty
 array of names for watch_names. Optional aliases and bank_names must also
 be arrays of valid names. Hold transfers between known accounts even when
 both accounts belong to one company. Reject failed Live identity checks
 before handing commands or text to the general assistant. Set the live
-company and tenant to TSK. Both bot tokens must identify the same bot.
+company and tenant to the same code. Set LIVE_COMPANY on the viewer to
+that code (absent means legacy TSK). Both bot tokens must identify the same bot.
 Use transactions.db and deliveries.db under that directory. Verify the
 intended book, Drive parent, bot identity and ownership against the
 deployment inventory separately before activation.

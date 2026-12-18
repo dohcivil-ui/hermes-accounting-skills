@@ -565,7 +565,7 @@ class Jobs:
             lines.append("/job correct LK-xxxxxxxx รหัสโครงการ หมวด\nดูรหัส LK จากรายละเอียดใน Dashboard")
             return {"text": "\n".join(lines)[:4000]}
         # Value links carry integer satang. Revalidate the amount before a preview.
-        match = re.fullmatch(r"/start job_(close|reopen|archive|restore|delete|pdf|value)_((?:PILOT-0[12]|TSK)-[0-9a-f]{16})(?:_(\d{1,12}))?", text)
+        match = re.fullmatch(r"/start job_(close|reopen|archive|restore|delete|pdf|value)_((?:PILOT-0[12]|TSK|TRM)-[0-9a-f]{16})(?:_(\d{1,12}))?", text)
         if match:
             op, pid, amount = match.groups()
             require(bool(amount) == (op == "value"))
@@ -580,4 +580,6 @@ class Jobs:
                 co = pid
                 pid = self.pilot.project_id(co, self.pilot.name(arg))
                 require(co in self.settings["books"])
-        return self.propose(pid.rsplit("-",1)[0], pid, op, arg, actor)
+        company = pid.rsplit("-",1)[0]
+        require(company in self.settings["books"])
+        return self.propose(company, pid, op, arg, actor)

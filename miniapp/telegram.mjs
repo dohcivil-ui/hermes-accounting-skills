@@ -28,6 +28,13 @@ async function owner(proof,env,now,telegramKey=tgKey) {
 }
 const headers={'Cache-Control':'private, no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','X-Robots-Tag':'noindex, nofollow'}
 const deny=()=>new Response('Access denied',{status:403,headers})
+function belongsTo(view,company){
+  return Object.keys(view.companies).join()===company&&
+    Object.entries(view.parent).every(([id,c])=>c===company&&id.startsWith(company+'-'))&&
+    Object.keys(view.names||{}).every(id=>view.parent[id]===company)&&
+    Object.keys(view.jobs||{}).every(id=>view.parent[id]===company)&&
+    view.rows.every(r=>view.parent[r.project]===company)
+}
 function asset(data,type) {
   return new Response(data,{headers:{...headers,'content-type':type+'; charset=utf-8','Content-Security-Policy':"default-src 'none'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'"}})
 }
@@ -43,7 +50,9 @@ const worker={
    if(req.method!=='POST'||!req.headers.get('content-type')?.startsWith('application/json'))return deny()
    const now=Math.floor(Date.now()/1000)
    try{
+     const company=env.LIVE_COMPANY??'TSK'
      if(production){
+       if(!['TSK','TRM'].includes(company))return deny()
        if(path==='/api/qa'||!env.LIVE_DB||!env.LIVE_BOT_ID||!env.LIVE_VERIFY_KEY||!env.LIVE_OWNER_CHECK)return deny()
        env={DB:env.LIVE_DB,PILOT_BOT_ID:env.LIVE_BOT_ID,PILOT_OWNER_CHECK:env.LIVE_OWNER_CHECK,PILOT_VERIFY_KEY:env.LIVE_VERIFY_KEY}
      }
@@ -57,15 +66,14 @@ const worker={
        if(!entry)return new Response('Waiting for staging',{status:503,headers})
        const saved=JSON.parse(entry.payload)
        if(saved.scope!==(production?'live-v1':path==='/api/qa'?'qa-v1':'pilot-v1'))return deny()
+       if(production&&!belongsTo(saved,company))return deny()
        return Response.json(saved,{headers})
      }
      if(path==='/api/snapshot'&&typeof body.payload==='string'&&await signed(env.PILOT_VERIFY_KEY,body.payload,body.signature)){
        const view=JSON.parse(body.payload)
        if(production){
          if(!['live-v1','live-stale-v1'].includes(view.scope))return deny()
-         if(view.scope==='live-v1'&&(Object.keys(view.companies).join()!=='TSK'||
-            Object.values(view.parent).some(c=>c!=='TSK')||
-            view.rows.some(r=>view.parent[r.project]!=='TSK')))return deny()
+         if(view.scope==='live-v1'&&!belongsTo(view,company))return deny()
        }else if(['live-v1','live-stale-v1'].includes(view.scope))return deny()
        if(!Number.isSafeInteger(view.stamp)||Math.abs(now-view.stamp)>120)return deny()
        const qa=view.scope==='qa-v1'||view.scope==='qa-stale-v1'
