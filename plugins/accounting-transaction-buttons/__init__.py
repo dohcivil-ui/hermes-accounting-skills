@@ -797,16 +797,25 @@ def _registered_handler_counts():
         handlers = getattr(getattr(candidate, "_app", None), "handlers", None)
         if not isinstance(handlers, dict):
             continue
+        try:
+            _validate_bindings(candidate)
+        except AdapterCompatibilityError:
+            continue
         expected = {
-            getattr(candidate._handle_text_message, "__func__", None): "text",
-            getattr(candidate._handle_callback_query, "__func__", None): "callback",
+            candidate._handle_text_message.__func__: "text",
+            candidate._handle_callback_query.__func__: "callback",
         }
         for group in handlers.values():
             for handler in group:
                 callback = getattr(handler, "callback", None)
+                # Managed Hermes wraps PTB callbacks during update admission.
+                # Inspect only the immediate target. Never replace the wrapper
+                # or bypass its update-claim and retry handling.
+                if getattr(callback, "_telegram_admitted", False) is True:
+                    callback = getattr(callback, "__wrapped__", None)
                 if getattr(callback, "__self__", None) is not candidate:
                     continue
-                kind = expected.get(getattr(callback, "__func__", callback))
+                kind = expected.get(getattr(callback, "__func__", None))
                 if kind is not None:
                     counts[kind] += 1
     return counts

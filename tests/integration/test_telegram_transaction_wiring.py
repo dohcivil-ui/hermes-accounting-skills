@@ -1588,6 +1588,51 @@ class TelegramTransactionWiringTests(unittest.TestCase):
         self.assertFalse(durable["needs_reference"])
         self.assertEqual(len(replies), 1)
 
+    def test_managed_admission_preserves_bound_buttons_and_filters_stale_handlers(self):
+        from functools import wraps
+
+        plugin = load_module("lekza_admission_test", PLUGIN_PATH)
+        name = "hermes_plugins.platforms__telegram.adapter"
+        events = []
+
+        class Adapter:
+            async def _handle_callback_query(self, update, context):
+                events.append("original")
+
+            async def _handle_text_message(self, update, context):
+                pass
+
+        def admitted(callback):
+            @wraps(callback)
+            async def dispatch(update, context):
+                events.append("admission")
+                return await callback(update, context)
+            dispatch._telegram_admitted = True
+            return types.SimpleNamespace(callback=dispatch)
+
+        Adapter.__module__ = name
+        adapter = Adapter()
+        stale = admitted(adapter._handle_callback_query)
+        with patch.dict(sys.modules, {name: types.SimpleNamespace(TelegramAdapter=Adapter)}):
+            self.assertTrue(plugin._patch_loaded_adapter())
+            text = admitted(adapter._handle_text_message)
+            callback = admitted(adapter._handle_callback_query)
+            other = admitted(Adapter()._handle_callback_query)
+            unknown = admitted(adapter._handle_callback_query)
+            del unknown.callback._telegram_admitted
+            handlers = [text, callback, stale, other, unknown]
+            originals = [item.callback for item in handlers]
+            adapter._app = types.SimpleNamespace(handlers={0: handlers})
+            plugin._rebind_loaded_adapter_instances()
+            self.assertEqual(plugin._registered_handler_counts(), {"text": 1, "callback": 1})
+            self.assertEqual([item.callback for item in handlers], originals)
+            with patch.object(plugin, "_live_company", return_value=False):
+                update = types.SimpleNamespace(callback_query=types.SimpleNamespace(data="other"))
+                asyncio.run(callback.callback(update, None))
+            self.assertEqual(events, ["admission", "original"])
+            handlers.remove(callback)
+            self.assertEqual(plugin._registered_handler_counts()["callback"], 0)
+
     def test_managed_reload_keeps_bound_adapter_without_trusting_new_class(self):
         plugin = load_module("lekza_reload_test", PLUGIN_PATH)
         name = "hermes_plugins.platforms__telegram.adapter"
