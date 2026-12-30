@@ -424,7 +424,7 @@ async def _answer_callback(query, text):
             _LOG.warning("Lekza callback acknowledgement unavailable (%s)", type(exc).__name__)
 
 
-async def _check_latest(message):
+async def _send_confirmation_uncertain_notice(message):
     try:
         await message.reply_text(
             "ยังแสดงผลการยืนยันไม่ได้ กรุณาตรวจ “รายการล่าสุด” ก่อน อย่าส่งสลิปซ้ำ",
@@ -606,12 +606,12 @@ def _patch_module_locked(mod_name, *, strict):
             elif long_running and result.get("error_code") not in {
                 "unauthorized", "not_found", "malformed_callback",
             }:
-                await _check_latest(message)
+                await _send_confirmation_uncertain_notice(message)
         except Exception as exc:
             # The write may already have committed. Never retry it on a UI error.
             _LOG.error("Lekza callback processing or display failed (%s)", type(exc).__name__)
             if long_running:
-                await _check_latest(message)
+                await _send_confirmation_uncertain_notice(message)
             elif result is None:
                 await _answer_callback(query, "ไม่สามารถดำเนินการได้")
 

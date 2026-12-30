@@ -1003,6 +1003,8 @@ class TelegramTransactionWiringTests(unittest.TestCase):
 
         self.assertFalse(failed["ok"])
         self.assertEqual(failed["prompt"]["current_state"], "failed")
+        self.assertIn("รายการล่าสุด", failed["prompt"]["text"])
+        self.assertNotIn("บันทึกไม่สำเร็จ", failed["prompt"]["text"])
         self.assertEqual(retried["prompt"]["current_state"], "confirmed")
         self.assertEqual(self.pipeline.calls, 2)
 
@@ -1163,6 +1165,24 @@ class TelegramTransactionWiringTests(unittest.TestCase):
         query.edit_message_text.assert_awaited_once()
         self._dispatch_review(payload)
         self.assertEqual(self.pipeline.calls, 1)
+
+    def test_stalled_confirm_popup_times_out_without_losing_the_save(self):
+        cancelled = []
+
+        async def stalled(**kwargs):
+            try:
+                await asyncio.sleep(6)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+
+        payload = self.callback(self.advance_to_review(), "confirm")
+        query = self._dispatch_review(payload, answer_error=stalled)
+        self.assertEqual(cancelled, [True])
+        self.assertEqual(self.pipeline.calls, 1)
+        self.assertEqual(self.flow.get_transaction(
+            self.record["transaction_id"], **self.actor)["current_state"], "confirmed")
+        query.edit_message_text.assert_awaited_once()
 
     def test_retry_ack_timeout_recovers_original_transaction(self):
         self.pipeline.fail_once = True
