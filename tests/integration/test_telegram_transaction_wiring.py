@@ -1003,6 +1003,8 @@ class TelegramTransactionWiringTests(unittest.TestCase):
 
         self.assertFalse(failed["ok"])
         self.assertEqual(failed["prompt"]["current_state"], "failed")
+        self.assertIn("รายการล่าสุด", failed["prompt"]["text"])
+        self.assertNotIn("บันทึกไม่สำเร็จ", failed["prompt"]["text"])
         self.assertEqual(retried["prompt"]["current_state"], "confirmed")
         self.assertEqual(self.pipeline.calls, 2)
 
@@ -1122,6 +1124,92 @@ class TelegramTransactionWiringTests(unittest.TestCase):
         self.assertEqual(len(lekza_query.edits), 1)
         durable = self.flow.get_transaction(self.record["transaction_id"], **self.actor)
         self.assertEqual(durable["current_state"], "cancelled")
+
+    def _dispatch_review(self, payload, *, answer_error=None, user=2002, edit_error=None):
+        from unittest.mock import AsyncMock
+
+        class Adapter:
+            async def _handle_callback_query(self, update, context):
+                raise AssertionError("Delegated a Lekza callback")
+
+            async def _handle_text_message(self, update, context):
+                pass
+
+        module = types.SimpleNamespace(
+            TelegramAdapter=Adapter, InlineKeyboardButton=lambda *a, **kw: kw,
+            InlineKeyboardMarkup=lambda rows: rows,
+        )
+        plugin = load_module("lekza_ack_test", PLUGIN_PATH)
+        plugin._set_controller_for_tests(self.controller)
+        query = types.SimpleNamespace(
+            data=payload, from_user=types.SimpleNamespace(id=user),
+            message=types.SimpleNamespace(chat_id=1001, reply_text=AsyncMock()),
+            answer=AsyncMock(side_effect=answer_error),
+            edit_message_text=AsyncMock(side_effect=edit_error),
+        )
+        with patch.dict(sys.modules, {"ack_adapter": module}), patch.dict(
+            os.environ, {"LEKZA_RUNTIME_ENV": "production"}, clear=True
+        ):
+            self.assertTrue(plugin._patch_module("ack_adapter"))
+            asyncio.run(Adapter()._handle_callback_query(
+                types.SimpleNamespace(callback_query=query), None
+            ))
+        return query
+
+    def test_confirm_ack_timeout_and_replay_save_once(self):
+        payload = self.callback(self.advance_to_review(), "confirm")
+        query = self._dispatch_review(payload, answer_error=TimeoutError())
+        self.assertEqual(self.flow.get_transaction(
+            self.record["transaction_id"], **self.actor)["current_state"], "confirmed")
+        query.answer.assert_awaited_once()
+        query.edit_message_text.assert_awaited_once()
+        self._dispatch_review(payload)
+        self.assertEqual(self.pipeline.calls, 1)
+
+    def test_stalled_confirm_popup_times_out_without_losing_the_save(self):
+        cancelled = []
+
+        async def stalled(**kwargs):
+            try:
+                await asyncio.sleep(6)
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+
+        payload = self.callback(self.advance_to_review(), "confirm")
+        query = self._dispatch_review(payload, answer_error=stalled)
+        self.assertEqual(cancelled, [True])
+        self.assertEqual(self.pipeline.calls, 1)
+        self.assertEqual(self.flow.get_transaction(
+            self.record["transaction_id"], **self.actor)["current_state"], "confirmed")
+        query.edit_message_text.assert_awaited_once()
+
+    def test_retry_ack_timeout_recovers_original_transaction(self):
+        self.pipeline.fail_once = True
+        failed = self.click(self.advance_to_review(), "confirm")["prompt"]
+        self._dispatch_review(self.callback(failed, "retry"), answer_error=TimeoutError())
+        self.assertEqual(self.flow.get_transaction(
+            self.record["transaction_id"], **self.actor)["current_state"], "confirmed")
+        self.assertEqual(self.pipeline.calls, 2)
+
+    def test_confirm_feedback_cannot_bypass_owner_or_stale_version(self):
+        review = self.advance_to_review()
+        payload = self.callback(review, "confirm")
+        foreign = self._dispatch_review(payload, user=999, answer_error=TimeoutError())
+        foreign.edit_message_text.assert_not_awaited()
+        foreign.message.reply_text.assert_not_awaited()
+        self.click(review, "back")
+        stale = self._dispatch_review(payload)
+        stale.message.reply_text.assert_awaited_once()
+        stale.edit_message_text.assert_not_awaited()
+        self.assertEqual(self.pipeline.calls, 0)
+
+    def test_confirm_edit_timeout_reports_uncertainty_without_reposting(self):
+        payload = self.callback(self.advance_to_review(), "confirm")
+        query = self._dispatch_review(payload, edit_error=TimeoutError())
+        query.message.reply_text.assert_awaited_once()
+        self.assertIn("รายการล่าสุด", query.message.reply_text.await_args.args[0])
+        self.assertEqual(self.pipeline.calls, 1)
 
     def test_live_denial_never_delegates_and_recovery_keeps_buttons(self):
         from unittest.mock import AsyncMock

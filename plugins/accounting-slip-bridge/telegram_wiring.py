@@ -647,6 +647,9 @@ class TelegramTransactionController:
             "drive_uploaded": "อัปโหลดสลิปแล้ว",
             "sheets_pending": "กำลังบันทึกรายการ",
             "cancelled": "ยกเลิกรายการแล้ว",
-            "failed": "บันทึกไม่สำเร็จ สามารถลองใหม่ได้",
+            "failed": (
+                "ยังยืนยันผลการบันทึกไม่ได้ กรุณาตรวจ “รายการล่าสุด” และสมุดบัญชีก่อน\n"
+                "ถ้ายังไม่พบรายการ ให้กด “ลองใหม่” จากข้อความนี้ อย่าส่งสลิปซ้ำ"
+            ),
         }
         return candidate_warning + labels.get(state, state)
