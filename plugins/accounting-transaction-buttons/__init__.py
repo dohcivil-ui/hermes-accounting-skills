@@ -414,6 +414,26 @@ def _rows(mod, prompt):
     return Markup([[button] for button in buttons])
 
 
+async def _answer_callback(query, text):
+    """The Telegram progress popup is independent of durable processing."""
+    answer = getattr(query, "answer", None)
+    if answer is not None:
+        try:
+            await asyncio.wait_for(answer(text=text), timeout=3)
+        except Exception as exc:
+            _LOG.warning("Lekza callback acknowledgement unavailable (%s)", type(exc).__name__)
+
+
+async def _check_latest(message):
+    try:
+        await message.reply_text(
+            "ยังแสดงผลการยืนยันไม่ได้ กรุณาตรวจ “รายการล่าสุด” ก่อน อย่าส่งสลิปซ้ำ",
+            parse_mode=None,
+        )
+    except Exception as exc:
+        _LOG.warning("Lekza callback notice unavailable (%s)", type(exc).__name__)
+
+
 async def _show_prompt(mod, query, prompt):
     text = str(prompt.get("text") or "Lekza")
     markup = _rows(mod, prompt)
@@ -552,17 +572,20 @@ def _patch_module_locked(mod_name, *, strict):
                 except Exception:
                     return
             return await _original(self, update, context)
-        answer = getattr(query, "answer", None)
         long_running = data.rsplit(":", 1)[-1] in {"cf", "rt"}
-        answered = False
+        message = getattr(query, "message", None)
+        chat_id = str(getattr(message, "chat_id", ""))
+        user_id = str(getattr(getattr(query, "from_user", None), "id", ""))
         try:
-            if long_running and answer is not None:
-                await answer(text="กำลังดำเนินการ")
-                answered = True
-            message = getattr(query, "message", None)
-            chat_id = str(getattr(message, "chat_id", ""))
-            user_id = str(getattr(getattr(query, "from_user", None), "id", ""))
             _validate_staging_actor(chat_id, user_id)
+        except Exception:
+            await _answer_callback(query, "ไม่สามารถดำเนินการได้")
+            return
+        if long_running:
+            _LOG.info("Lekza confirm/retry received")
+            await _answer_callback(query, "กำลังตรวจสอบ")
+        result = None
+        try:
             result = await asyncio.to_thread(
                 _controller_from_environment().handle_callback,
                 data,
@@ -570,19 +593,27 @@ def _patch_module_locked(mod_name, *, strict):
                 chat_id=chat_id,
                 telegram_user_id=user_id,
             )
-            if answer is not None and not answered:
-                await answer(
-                    text="สำเร็จ" if result.get("ok") else "ไม่สามารถดำเนินการได้"
-                )
+            if long_running:
+                _LOG.info("Lekza confirm/retry controller returned ok=%s prompt=%s",
+                          bool(result.get("ok")), bool(result.get("prompt")))
+            else:
+                await _answer_callback(query, "สำเร็จ" if result.get("ok") else "ไม่สามารถดำเนินการได้")
             if result.get("error_code") == "correction_pending":
                 # Reply separately so the original confirm/retry buttons survive recovery.
                 return await message.reply_text(result["message"], parse_mode=None)
             if result.get("prompt"):
                 await _show_prompt(mod, query, result["prompt"])
-        except Exception:
-            _LOG.exception("Lekza callback failed transaction_id=%s", data.split(":")[1] if ":" in data else "unknown")
-            if answer is not None and not answered:
-                await answer(text="ไม่สามารถดำเนินการได้")
+            elif long_running and result.get("error_code") not in {
+                "unauthorized", "not_found", "malformed_callback",
+            }:
+                await _check_latest(message)
+        except Exception as exc:
+            # The write may already have committed. Never retry it on a UI error.
+            _LOG.error("Lekza callback processing or display failed (%s)", type(exc).__name__)
+            if long_running:
+                await _check_latest(message)
+            elif result is None:
+                await _answer_callback(query, "ไม่สามารถดำเนินการได้")
 
     async def handle_text(self, update, context, _original=original_text):
         message = getattr(update, "message", None)
