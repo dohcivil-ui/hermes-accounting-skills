@@ -263,6 +263,7 @@ function report(){
   }).join('')}</div>`
 }
 function render(){
+  if(denied)return
   nav()
   main.innerHTML=notice()+heading()+(page==='home'||page==='report'?dashboard(page==='report'):page==='setting'?settings():listing())+report()
   plot()
@@ -349,6 +350,7 @@ document.addEventListener('click',e=>{
   const el=e.target.closest('[data-action]')
   if(!el)return
   const [k,...parts]=el.dataset.action.split(':'),v=parts.join(':')
+  if(denied&&k!=='close-app')return
   if(k==='welcome')welcome()
   if(k==='guide')modal('<h2>เริ่มทดลองใน 3 ขั้น</h2><p>1. เลือกโครงการที่มุมขวาบนเพื่อดูยอดแยกกัน</p><p>2. เปิดรายการรอยืนยัน ตรวจยอดและหมวดก่อนยืนยัน</p><p>3. ลองเพิ่มรายการ 1 บาทด้วยเลขอ้างอิงใหม่ แล้วค้นหาเลขเดิมเพื่อดูประวัติ</p><p>ข้อมูลตัวอย่างเก็บในเบราว์เซอร์ หากต้องการเริ่มจากศูนย์ เลือก ตั้งค่า → ทดลองในเครื่อง</p>')
   if(k==='features')modal('<h2>ความสามารถ</h2><p>กรองตามโครงการ ดูยอดรายวัน สัปดาห์ เดือน ค้นรายการ ตรวจและแก้ข้อมูลตัวอย่าง ดูประวัติและพิมพ์รายงาน</p><p>การอ่านสลิป OCR และบันทึกใน Staging ทำผ่านบอตแยกต่างหาก</p>'+tg())
@@ -423,10 +425,24 @@ function showEntry(reason){
     </div></section>`
 }
 let loading=false, lastSnapshot='', lastDate='', denied=false
+function clearViewer(){
+  denied=true
+  if(dlg.open)dlg.close()
+  dlg.innerHTML=$('aside').innerHTML=$('nav').innerHTML=''
+  const toastNode=$('#toast')
+  if(toastNode)toastNode.textContent=''
+  current=null
+  rows=[];source=[];companies={};owners={};jobs={}
+  for(const k of Object.keys(names))delete names[k]
+  company=project=query=asof=version=lastSnapshot=lastDate=''
+  document.body.classList.add('entryMode')
+  showEntry('denied')
+}
 function autoRefresh(){
   const app=window.Telegram?.WebApp
-  if(document.hidden||app?.isActive===false||mode!=='telegram'||denied||
-     current||dlg.open||!['home','report'].includes(page))return
+  if(document.hidden||app?.isActive===false||mode!=='telegram'||denied)return
+  if(!app?.initData)return clearViewer()
+  // Refresh authorization even during review. A successful read leaves editors alone.
   return connect(true)
 }
 async function connect(background=false){
@@ -443,15 +459,11 @@ async function connect(background=false){
     if(!background)tgApp.ready()
     const res=await fetch(qa?'/api/qa':'/api/pilot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({initData:tgApp.initData}),cache:'no-store',redirect:'error',
       signal:typeof AbortSignal!=='undefined'?AbortSignal.timeout?.(12000):undefined})
-    if(res.status===403){
-      denied=true
-      if(dlg.open)dlg.close()
-      $('aside').innerHTML=$('nav').innerHTML=''
-      document.body.classList.add('entryMode')
-      return showEntry('denied')
-    }
+    if(denied)return
+    if(res.status===403||res.status===401)return clearViewer()
     if(!res.ok)throw Error()
     const snapshot=await res.json()
+    if(denied)return
     if(background&&(current||dlg.open||!['home','report'].includes(page)))return
     if(production?snapshot.scope!=='live-v1':qa?snapshot.scope!=='qa-v1':['live-v1','qa-v1'].includes(snapshot.scope))throw Error()
     if(!snapshot.companies||!snapshot.parent||!snapshot.names)throw Error()

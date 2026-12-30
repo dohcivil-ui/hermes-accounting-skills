@@ -14,9 +14,17 @@ from pathlib import Path
 import sys
 import threading
 import time
+import weakref
 
 
 _PATCH_ATTR = "_lekza_transaction_buttons_v1"
+_TELEGRAM_MODULES = (
+    "hermes_plugins.platforms__telegram.adapter",
+    "hermes_plugins.telegram_platform.adapter",
+    "plugins.platforms.telegram.adapter",
+)
+_PATCH_LOCK = threading.RLock()
+_PATCHED = weakref.WeakKeyDictionary()
 _CONTROLLER = None
 _INGRESS_LEDGER = None
 _CONTROLLER_LOCK = threading.Lock()
@@ -409,7 +417,42 @@ async def _show_prompt(mod, query, prompt):
         await edit(text=text, reply_markup=markup)
 
 
+async def _recover_prompts(adapter, message, chat, user):
+    """Retry the notification only. Never call OCR, transitions or the save pipeline."""
+    try:
+        _menu_owner(chat, user)
+        if not _live_company():
+            return
+        expected = os.environ["TELEGRAM_BOT_TOKEN"].split(":", 1)[0]
+        if str(adapter._bot.id) != expected:
+            return
+        actor = dict(platform="telegram", chat_id=chat, telegram_user_id=user)
+        controller = _controller_from_environment()
+        tenant = os.environ["LEKZA_TENANT_ID"]
+        pending = await asyncio.to_thread(controller.undelivered_prompts, tenant, **actor)
+        delivered = False
+        for tid in pending:
+            claim = await asyncio.to_thread(controller.acquire_initial_prompt_delivery, tid, **actor)
+            if claim is not None:
+                await _deliver_initial_prompt(controller, adapter, {"transaction_id": tid}, actor, claim)
+                delivered = True
+        if not pending:
+            await message.reply_text("ไม่มีการ์ดค้างส่ง โปรดตรวจการ์ดเดิมและรายการล่าสุดก่อนส่งสลิปอีกครั้ง")
+        elif not delivered:
+            await message.reply_text("กำลังส่งการ์ด กรุณารอสักครู่แล้วตรวจแชทเดิม อย่าส่งรูปซ้ำ")
+    except PermissionError:
+        return
+    except Exception as exc:
+        _LOG.error("Lekza prompt recovery failed: %s", type(exc).__name__)
+        await message.reply_text("ยังเรียกการ์ดไม่ได้ กรุณาแจ้งผู้ดูแลและอย่าส่งสลิปซ้ำ")
+
+
 def _patch_module(mod_name, *, strict=False):
+    with _PATCH_LOCK:
+        return _patch_module_locked(mod_name, strict=strict)
+
+
+def _patch_module_locked(mod_name, *, strict):
     mod = sys.modules.get(mod_name)
     if mod is None:
         if strict:
@@ -425,7 +468,7 @@ def _patch_module(mod_name, *, strict=False):
             )
         return False
     _validate_adapter_class(adapter_cls)
-    if getattr(adapter_cls, _PATCH_ATTR, False):
+    if vars(adapter_cls).get(_PATCH_ATTR, False):
         return True
     original_callback = getattr(adapter_cls, "_handle_callback_query", None)
     original_text = getattr(adapter_cls, "_handle_text_message", None)
@@ -464,6 +507,8 @@ def _patch_module(mod_name, *, strict=False):
                 if live:
                     return
                 return await _original(self, update, context)
+        if _live_company() and command == "/recover":
+            return await _recover_prompts(self, message, chat, user)
         if _company_menu() and (raw == "/job" or raw.startswith(("/job ", "/start job_"))):
             return await job_command(message, raw)
         if menu:
@@ -560,6 +605,8 @@ def _patch_module(mod_name, *, strict=False):
             bool(text),
         )
         if text:
+            if live and text.strip().lower() == "/recover":
+                return await _recover_prompts(self, message, str(chat_id_value), str(user_id_value))
             if _company_menu() and (text == "/job" or text.startswith(("/job ", "/start job_"))):
                 return await job_command(message, text)
             if _company_menu() and text in _CHAT_ACTIONS:
@@ -669,15 +716,21 @@ def _patch_module(mod_name, *, strict=False):
         setattr(adapter_cls, "_handle_command", handle_command)
     setattr(adapter_cls, "send_lekza_transaction_prompt", send_lekza_transaction_prompt)
     setattr(adapter_cls, _PATCH_ATTR, True)
+    if mod_name in _TELEGRAM_MODULES:
+        methods = {
+            "_handle_text_message": handle_text,
+            "_handle_callback_query": handle_callback,
+            "send_lekza_transaction_prompt": send_lekza_transaction_prompt,
+        }
+        if vars(adapter_cls).get("_handle_command") is handle_command:
+            methods["_handle_command"] = handle_command
+        _PATCHED[adapter_cls] = methods
     return True
 
 
 def _patch_loaded_adapter():
     patched = False
-    for name in (
-        "hermes_plugins.telegram_platform.adapter",
-        "plugins.platforms.telegram.adapter",
-    ):
+    for name in _TELEGRAM_MODULES:
         try:
             patched = _patch_module(name) or patched
         except AdapterCompatibilityError as exc:
@@ -685,17 +738,15 @@ def _patch_loaded_adapter():
     return patched
 
 
+def _known_adapter_classes():
+    with _PATCH_LOCK:
+        return set(_PATCHED)
+
+
 def _rebind_loaded_adapter_instances():
     """Repair callbacks captured before this plugin patched the adapter class."""
     rebound = {"text": 0, "callback": 0}
-    adapter_classes = {
-        getattr(sys.modules.get(name), "TelegramAdapter", None)
-        for name in (
-            "hermes_plugins.telegram_platform.adapter",
-            "plugins.platforms.telegram.adapter",
-        )
-    }
-    adapter_classes.discard(None)
+    adapter_classes = _known_adapter_classes()
     if not adapter_classes:
         return rebound
     for candidate in gc.get_objects():
@@ -710,14 +761,7 @@ def _rebind_loaded_adapter_instances():
 def _registered_handler_counts():
     """Count handlers already bound to the currently patched methods."""
     counts = {"text": 0, "callback": 0}
-    adapter_classes = {
-        getattr(sys.modules.get(name), "TelegramAdapter", None)
-        for name in (
-            "hermes_plugins.telegram_platform.adapter",
-            "plugins.platforms.telegram.adapter",
-        )
-    }
-    adapter_classes.discard(None)
+    adapter_classes = _known_adapter_classes()
     for candidate in gc.get_objects():
         if type(candidate) not in adapter_classes:
             continue
@@ -812,13 +856,21 @@ def _telegram_adapter(gateway):
     for key, adapter in adapters.items():
         platform = getattr(key, "value", key)
         if str(platform).lower() == "telegram":
-            module_name = adapter.__class__.__module__
-            module = sys.modules.get(module_name)
-            if module is None or getattr(module, "TelegramAdapter", None) is not adapter.__class__:
-                raise AdapterCompatibilityError(
-                    "Loaded Telegram adapter class cannot be resolved to its module"
-                )
-            _patch_module(module_name, strict=True)
+            cls = type(adapter)
+            with _PATCH_LOCK:
+                module = sys.modules.get(cls.__module__)
+                if getattr(module, "TelegramAdapter", None) is cls:
+                    _patch_module(cls.__module__, strict=True)
+                elif cls not in _PATCHED:
+                    raise AdapterCompatibilityError(
+                        "Loaded Telegram adapter class cannot be resolved to its module"
+                    )
+                # A managed module can change while its original adapter is polling.
+                # Check the binding on the running instance even after such a reload.
+                for name, fn in _PATCHED.get(cls, {}).items():
+                    bound = getattr(adapter, name, None)
+                    if getattr(bound, "__self__", None) is not adapter or getattr(bound, "__func__", None) is not fn:
+                        raise AdapterCompatibilityError("Unexpected Telegram method binding")
             _rebind_registered_handlers(adapter)
             return adapter
     raise AdapterCompatibilityError("Gateway has no loaded Telegram adapter")
@@ -921,17 +973,19 @@ async def _deliver_initial_prompt(controller, adapter, record, actor, claim):
 
 
 def _log_delivery_result(task):
+    if task.cancelled():
+        _LOG.warning("Lekza initial prompt task cancelled")
+        return
     try:
         task.result()
     except Exception as exc:
-        _LOG.error("Lekza initial Telegram prompt delivery failed: %s", exc)
+        _LOG.error("Lekza initial Telegram prompt delivery failed: %s", type(exc).__name__)
 
 
 def handoff_ocr_result(
     event, gateway, session_store, *, source_image_path, ocr_result
 ):
     """Durably create/recover an OCR transaction and claim its first prompt."""
-    adapter = _telegram_adapter(gateway)
     source = getattr(event, "source", None)
     if source is None:
         raise ValueError("Telegram OCR handoff requires event.source")
@@ -946,6 +1000,15 @@ def handoff_ocr_result(
     if not actor["chat_id"] or not actor["telegram_user_id"]:
         raise ValueError("Telegram OCR handoff requires chat and user identity")
     _validate_staging_actor(actor["chat_id"], actor["telegram_user_id"])
+    if _live_company():
+        expected = os.environ["TELEGRAM_BOT_TOKEN"].split(":", 1)[0]
+        bot_ids = [
+            str(getattr(getattr(adapter, "_bot", None), "id", ""))
+            for key, adapter in gateway.adapters.items()
+            if str(getattr(key, "value", key)).lower() == "telegram"
+        ]
+        if actor["platform"] != "telegram" or bot_ids != [expected]:
+            raise PermissionError("Private company bot required")
     tenant_id = str(os.environ.get("LEKZA_TENANT_ID") or actor["chat_id"])
     controller = _controller_from_environment()
     caption = str(getattr(event, "text", "") or getattr(event, "caption", "") or "")
@@ -963,6 +1026,12 @@ def handoff_ocr_result(
     _LOG.info(
         "Lekza OCR handoff transaction_id=%s", record["transaction_id"]
     )
+    try:
+        adapter = _telegram_adapter(gateway)
+    except AdapterCompatibilityError:
+        _LOG.error("Lekza adapter unavailable, first prompt pending")
+        return {"transaction": record, "prompt_invoked": False, "task": None,
+                "delivery_pending": True}
     claim = controller.acquire_initial_prompt_delivery(
         record["transaction_id"], **actor
     )
@@ -972,7 +1041,12 @@ def handoff_ocr_result(
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        asyncio.run(delivery)
+        try:
+            asyncio.run(delivery)
+        except Exception as exc:
+            _LOG.error("Lekza initial Telegram prompt delivery failed: %s", type(exc).__name__)
+            return {"transaction": record, "prompt_invoked": True, "task": None,
+                    "delivery_pending": True}
         task = None
     else:
         task = loop.create_task(delivery)

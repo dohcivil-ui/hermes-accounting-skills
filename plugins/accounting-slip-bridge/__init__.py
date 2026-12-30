@@ -1,3 +1,4 @@
+import asyncio
 import os
 import sys
 import json
@@ -14,24 +15,6 @@ from pathlib import Path
 
 
 _STAGING_GUARD = None
-_MAX_DIAGNOSTIC_MESSAGE_LENGTH = 160
-_URL_PATTERN = re.compile(r"(?i)\b(?:https?|file)://[^\s,;]+")
-_RAW_OCR_PATTERN = re.compile(r"(?is)\braw[ _-]?ocr(?:[ _-]?text)?\s*[:=].*$")
-_SENSITIVE_VALUE_PATTERN = re.compile(
-    r"(?i)\b("
-    r"token|secret|credential|authorization|api[ _-]?key|"
-    r"google(?:[ _-]?(?:resource|drive|sheet|spreadsheet|folder))?[ _-]?id|"
-    r"telegram[ _-]?id|chat[ _-]?id|user[ _-]?id|bot[ _-]?id|"
-    r"drive[ _-]?id|spreadsheet[ _-]?id|folder[ _-]?id"
-    r")\b\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
-)
-_ABSOLUTE_PATH_PATTERN = re.compile(
-    r"(?i)(?:\b[A-Z]:[\\/]|(?<![:/])/(?:data|tmp|var|home)/)[^\s,;]+"
-)
-_OPAQUE_ID_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"
-)
-_NUMERIC_ID_PATTERN = re.compile(r"(?<!\d)\d{5,}(?!\d)")
 _REFERENCE_FALLBACK_KEYS = {
     "reference",
     "referenceno",
@@ -112,20 +95,6 @@ _AKSON_PARTY_NOTE_EXTRACTION_INSTRUCTIONS = (
     "และห้ามสร้างหรือสรุป note; ถ้าไม่มีหรืออ่านไม่ชัดให้คืนค่าว่าง"
 )
 _AMBIGUOUS_STRUCTURED_DATE = "__lekza_ambiguous_structured_date__"
-
-
-def _sanitized_error_message(exc):
-    message = " ".join(str(exc).split())
-    message = _RAW_OCR_PATTERN.sub("raw_ocr_text=<redacted>", message)
-    message = _URL_PATTERN.sub("<redacted-url>", message)
-    message = _SENSITIVE_VALUE_PATTERN.sub(r"\1=<redacted>", message)
-    message = _ABSOLUTE_PATH_PATTERN.sub("<redacted-path>", message)
-    message = _OPAQUE_ID_PATTERN.sub("<redacted-id>", message)
-    message = _NUMERIC_ID_PATTERN.sub("<redacted-id>", message)
-    message = message.strip()
-    if not message:
-        message = "<redacted>"
-    return message[:_MAX_DIAGNOSTIC_MESSAGE_LENGTH]
 
 
 def _structured_reference(value):
@@ -915,8 +884,15 @@ def call_akson_ocr(image_path_or_url):
     }
 
 
-def _duplicate_ingress_response(outcome):
+def _duplicate_ingress_response(outcome, gateway, source):
     status = getattr(outcome, "status", "failed")
+    if _live_runtime():
+        notices = {
+            "duplicate": "พบสลิปเดิมแล้ว กรุณาตรวจรายการล่าสุดหรือพิมพ์ /recover หากยังไม่ได้รับปุ่มยืนยัน",
+            "processing": "กำลังตรวจสลิปนี้อยู่ กรุณารอสักครู่และอย่าส่งซ้ำ",
+        }
+        return _private_notice(gateway, source, notices.get(
+            status, "ยังตรวจสอบสลิปไม่ได้ กรุณาแจ้งผู้ดูแลและอย่าส่งสลิปซ้ำ"))
     transaction_id = getattr(outcome, "transaction_id", None)
     if status == "duplicate":
         detail = f" transaction_id={transaction_id}" if transaction_id else ""
@@ -944,11 +920,60 @@ def _duplicate_ingress_response(outcome):
         )
     return {"action": "rewrite", "text": message}
 
+
+def _live_runtime():
+    return os.environ.get("LEKZA_RUNTIME_ENV") == "production" and (
+        "LEKZA_LIVE_COMPANY" in os.environ or Path("/data/lekza-live").exists()
+    )
+
+
+def _handoff_notice(gateway, source, *, pending):
+    """Never forward failed OCR fields or the live attachment to the agent."""
+    text = ("เก็บร่างไว้แล้ว แต่ยังตรวจการส่งปุ่มไม่ได้ หากไม่มีการ์ดในแชท พิมพ์ /recover กรุณาอย่าส่งสลิปซ้ำ"
+            if pending else
+            "ยังตรวจสอบสถานะสลิปไม่ได้ กรุณาแจ้งผู้ดูแล อย่าส่งสลิปซ้ำหรือบันทึกซ้ำ")
+    if not _live_runtime():
+        return {"action": "rewrite", "text": text}
+    return _private_notice(gateway, source, text)
+
+
+def _private_notice(gateway, source, text):
+    async def notify():
+        try:
+            _authorize_runtime_actor(source, gateway)
+            for key, adapter in gateway.adapters.items():
+                if str(getattr(key, "value", key)).lower() == "telegram":
+                    await adapter._bot.send_message(chat_id=int(source.chat_id), text=text)
+                    break
+        except Exception:
+            # Notification failure cannot undo a draft or authorize another write.
+            return
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.run(notify())
+    else:
+        loop.create_task(notify())
+    return {"action": "skip"}
+
+
+def _diagnostic(fields):
+    """An unavailable diagnostic sink must never change the transaction outcome."""
+    try:
+        os.makedirs("/data/logs", exist_ok=True)
+        with open("/data/logs/accounting-slip-bridge.log", "a", encoding="utf-8") as log:
+            log.write(json.dumps(fields, ensure_ascii=False) + "\n")
+    except (OSError, ValueError, TypeError):
+        return
+
+
 def register(ctx):
     def pre_gateway_dispatch_hook(event, gateway=None, session_store=None, **kwargs):
         downloaded_media = False
         target_path = None
         durable_handoff = False
+        preserve_source = False
         try:
             # 2. Platform from event.source.platform (handle Enum / string)
             source = getattr(event, "source", None)
@@ -1023,19 +1048,14 @@ def register(ctx):
                     event, gateway
                 )
                 if existing_ingress is not None and existing_ingress.status != "resume":
-                    return _duplicate_ingress_response(existing_ingress)
+                    return _duplicate_ingress_response(existing_ingress, gateway, source)
 
-            log_dir = "/data/logs"
-            os.makedirs(log_dir, exist_ok=True)
-            log_file = os.path.join(log_dir, "accounting-slip-bridge.log")
-            log_entry = {
+            _diagnostic({
                 "hook_fired": True,
                 "platform": platform_val,
                 "media_count": len(media_urls or []),
                 "message_id": message_id
-            }
-            with open(log_file, "a", encoding="utf-8") as f:
-                f.write(json.dumps(log_entry, ensure_ascii=False) + "\n")
+            })
 
             media_is_remote = str(chosen_media).startswith(("http://", "https://"))
             downloaded_media = media_is_remote
@@ -1089,19 +1109,18 @@ def register(ctx):
                     ocr_reader=read_normalized_ocr,
                 )
                 if ingress_outcome.status != "ready":
-                    with open(log_file, "a", encoding="utf-8") as f:
-                        f.write(json.dumps({
-                            "hook_fired": True,
-                            "platform": platform_val,
-                            "media_is_remote": media_is_remote,
-                            "ingress_status": ingress_outcome.status,
-                        }, ensure_ascii=False) + "\n")
+                    _diagnostic({
+                        "hook_fired": True,
+                        "platform": platform_val,
+                        "media_is_remote": media_is_remote,
+                        "ingress_status": ingress_outcome.status,
+                    })
                     if downloaded_media:
                         try:
                             os.remove(target_path)
                         except OSError:
                             pass
-                    return _duplicate_ingress_response(ingress_outcome)
+                    return _duplicate_ingress_response(ingress_outcome, gateway, source)
                 ocr_res = ingress_outcome.ocr_result
                 persisted_date_ambiguity = (
                     _has_ambiguous_structured_date(ocr_res)
@@ -1132,7 +1151,7 @@ def register(ctx):
                             os.remove(target_path)
                         except OSError:
                             pass
-                    return _duplicate_ingress_response(ingress_outcome)
+                    return _duplicate_ingress_response(ingress_outcome, gateway, source)
                 if ocr_reader_called:
                     _add_extracted_party_note(ocr_res, target_path)
                     ocr_res["ocr_meter"] = _usage(_meter.get())
@@ -1150,26 +1169,19 @@ def register(ctx):
                     )
             
             # Log OCR result update
-            ocr_log = {
+            _diagnostic({
                 "hook_fired": True,
                 "platform": platform_val,
                 "media_is_remote": str(chosen_media).startswith(("http://", "https://")),
                 "akson_called": ocr_res.get("akson_called", False),
                 "confidence": ocr_res.get("confidence"),
                 "http_status": ocr_res.get("http_status"),
-                "error": ocr_res.get("error")
-            }
-            with open(log_file, "a", encoding="utf-8") as f:
-                f.write(json.dumps(ocr_log, ensure_ascii=False) + "\n")
+                "has_error": bool(ocr_res.get("error"))
+            })
 
             if ocr_res.get("akson_called"):
-                confidence = ocr_res.get("confidence")
-                raw_text = ocr_res.get("raw_ocr_text", "")
-                parsed_fields = ocr_res.get("parsed", {})
-                usage = ocr_res.get("usage", {})
-
-                handoff_error = None
-                transaction_id = None
+                # A committed draft may reference this file even if the next step fails.
+                preserve_source = True
                 try:
                     if telegram_buttons is None:
                         import lekza_accounting_transaction_buttons as telegram_buttons
@@ -1209,12 +1221,19 @@ def register(ctx):
                         telegram_buttons.complete_ocr_ingress(
                             ingress_outcome, transaction_id
                         )
-                    with open(log_file, "a", encoding="utf-8") as f:
-                        f.write(json.dumps({
-                            "telegram_transaction_handoff": True,
-                            "transaction_id": transaction_id,
-                            "message_id": message_id,
-                        }, ensure_ascii=False) + "\n")
+                    if handoff.get("delivery_pending"):
+                        return _handoff_notice(gateway, source, pending=True)
+                    task = handoff.get("task")
+                    if task is not None and _live_runtime():
+                        def notify_failure(done):
+                            if not done.cancelled() and done.exception() is not None:
+                                _handoff_notice(gateway, source, pending=True)
+                        task.add_done_callback(notify_failure)
+                    _diagnostic({
+                        "telegram_transaction_handoff": True,
+                        "transaction_id": transaction_id,
+                        "message_id": message_id,
+                    })
                 except Exception as exc:
                     if (
                         ingress_outcome is not None
@@ -1235,44 +1254,14 @@ def register(ctx):
                                 os.remove(target_path)
                             except OSError:
                                 pass
-                        return _duplicate_ingress_response(ingress_outcome)
-                    handoff_error = type(exc).__name__
-                    with open(log_file, "a", encoding="utf-8") as f:
-                        f.write(json.dumps({
-                            "telegram_transaction_handoff_failed": True,
-                            "error_type": handoff_error,
-                            "error_message": _sanitized_error_message(exc),
-                        }, ensure_ascii=False) + "\n")
-                    if downloaded_media and not durable_handoff:
-                        try:
-                            os.remove(target_path)
-                        except OSError:
-                            pass
+                        return _duplicate_ingress_response(ingress_outcome, gateway, source)
+                    _diagnostic({
+                        "telegram_transaction_handoff_failed": True,
+                        "error_type": type(exc).__name__,
+                    })
+                    return _handoff_notice(gateway, source, pending=durable_handoff)
 
-                if durable_handoff:
-                    return {"action": "skip"}
-
-                rewrite_text = f"""[AksonOCR Slip Result]
-- OCR source: AksonOCR (Vision OCR is strictly prohibited for this slip)
-- confidence: {confidence}
-- raw_ocr_text: {raw_text}
-- parsed fields: {json.dumps(parsed_fields, ensure_ascii=False)}
-- usage: {json.dumps(usage, ensure_ascii=False)}
-- status: handoff_failed
-- transaction_id: {transaction_id or "unavailable"}
-- telegram_buttons: {"scheduled" if transaction_id else "unavailable"}
-
-คำสั่งระบบสำหรับ Agent:
-1. ห้ามใช้ Vision อ่านสลิปซ้ำ ให้สรุปรายการจากผล AksonOCR ด้านบนเท่านั้น
-2. แจ้งว่าส่งต่อเข้า durable transaction flow ไม่สำเร็จ และยังยืนยันสถานะบันทึกไม่ได้ ต้องตรวจรายการเดิมก่อนดำเนินการต่อ
-3. ห้ามเปิด wizard เรียก clarify ขอ Confirm หรือถือว่าข้อความยืนยันเป็นสิทธิ์บันทึกแทน durable callback
-4. ห้ามเขียน Google Drive / Google Sheets สร้าง master data หรือแก้ pending state เอง
-5. ห้ามสั่งส่งสลิปซ้ำหรือเรียก OCR ซ้ำ และห้ามอ้างว่ารายการยังไม่ถูกสร้าง
-"""
-                return {
-                    "action": "rewrite",
-                    "text": rewrite_text
-                }
+                return {"action": "skip"}
 
             if downloaded_media:
                 try:
@@ -1282,21 +1271,15 @@ def register(ctx):
             return {"action": "skip"}
 
         except Exception as e:
-            if downloaded_media and target_path and not durable_handoff:
+            if downloaded_media and target_path and not preserve_source:
                 try:
                     os.remove(target_path)
                 except OSError:
                     pass
-            try:
-                log_dir = "/data/logs"
-                os.makedirs(log_dir, exist_ok=True)
-                with open(os.path.join(log_dir, "accounting-slip-bridge.log"), "a", encoding="utf-8") as f:
-                    f.write(json.dumps({
-                        "error": "accounting slip processing failed",
-                        "error_type": type(e).__name__,
-                    }, ensure_ascii=False) + "\n")
-            except Exception:
-                pass
+            _diagnostic({
+                "error": "accounting slip processing failed",
+                "error_type": type(e).__name__,
+            })
             return {"action": "skip"}
 
         return None

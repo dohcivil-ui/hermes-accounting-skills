@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import json
 import os
@@ -6,7 +7,7 @@ import tempfile
 import types
 import unittest
 from enum import Enum
-from unittest.mock import mock_open, patch
+from unittest.mock import AsyncMock, mock_open, patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1437,7 +1438,64 @@ class AccountingSlipBridgeTests(unittest.TestCase):
         self.assertEqual(handed_off, ["SYNTHETIC-HANDOFF-001"])
         fallback.assert_not_called()
 
-    def test_handoff_failure_log_has_sanitized_truncated_error_message(self):
+    def test_async_send_failure_keeps_ingress_complete_when_diagnostics_unavailable(self):
+        send = AsyncMock()
+        gateway = types.SimpleNamespace(adapters={
+            "telegram": types.SimpleNamespace(_bot=types.SimpleNamespace(send_message=send))})
+        event = types.SimpleNamespace(source=types.SimpleNamespace(
+            platform="telegram", user_id="101", chat_id="101"), media_urls=["sample.jpg"],
+            media_types=["image/jpeg"], message_id="synthetic")
+        outcomes = []
+
+        async def fail():
+            raise TimeoutError("sensitive")
+
+        def handoff(*args, **kwargs):
+            return {"transaction": {"transaction_id": "tx"}, "task": asyncio.create_task(fail())}
+
+        buttons = self._buttons_with_ingress(handoff)
+        buttons.complete_ocr_ingress = lambda outcome, tid: outcomes.append(tid)
+
+        async def run():
+            result = self._image_hook()(event, gateway=gateway)
+            for _ in range(4):
+                await asyncio.sleep(0)
+            return result
+
+        with patch.dict(os.environ, {"LEKZA_RUNTIME_ENV": "production", "LEKZA_LIVE_COMPANY": "TSK"}), \
+                patch.dict("sys.modules", {"lekza_accounting_transaction_buttons": buttons}), \
+                patch.object(self.module, "_authorize_runtime_actor"), \
+                patch.object(self.module, "_materialize_media", return_value="sample.jpg"), \
+                patch.object(self.module, "_add_extracted_party_note"), \
+                patch.object(self.module, "call_akson_ocr", return_value={
+                    "akson_called": True, "parsed": {"date": "2026-11-01", "amount": "10.00"}}), \
+                patch.object(self.module.os, "makedirs", side_effect=OSError("log unavailable")):
+            self.assertEqual(asyncio.run(run()), {"action": "skip"})
+        self.assertEqual(outcomes, ["tx"])
+        send.assert_awaited_once()
+        self.assertIn("/recover", send.await_args.kwargs["text"])
+        self.assertNotIn("sensitive", str(send.await_args))
+
+    def test_live_duplicate_and_failure_skip_model_and_require_owner(self):
+        send = AsyncMock()
+        adapter = types.SimpleNamespace(_bot=types.SimpleNamespace(send_message=send))
+        gateway = types.SimpleNamespace(adapters={"telegram": adapter})
+        source = types.SimpleNamespace(chat_id="101", user_id="101")
+        duplicate = types.SimpleNamespace(status="duplicate", transaction_id="private")
+        with patch.dict(os.environ, {"LEKZA_RUNTIME_ENV": "production", "LEKZA_LIVE_COMPANY": "TSK"}), \
+                patch.object(self.module, "_authorize_runtime_actor") as authorize:
+            authorize.side_effect = PermissionError()
+            self.assertEqual(self.module._handoff_notice(gateway, source, pending=True), {"action": "skip"})
+            send.assert_not_awaited()
+            authorize.side_effect = None
+            self.assertEqual(self.module._handoff_notice(gateway, source, pending=True), {"action": "skip"})
+            self.assertIn("/recover", send.await_args.kwargs["text"])
+            self.assertEqual(self.module._duplicate_ingress_response(duplicate, gateway, source), {"action": "skip"})
+            self.assertEqual(send.await_count, 2)
+            self.assertEqual(send.await_args.kwargs["chat_id"], 101)
+            self.assertNotIn("private", str(send.await_args))
+
+    def test_handoff_failure_log_excludes_freeform_error_message(self):
         secret_token = "synthetic-secret-token-value"
         file_url = "file:///synthetic/private/slip.jpg"
         google_id = "syntheticGoogleResourceId123456789"
@@ -1482,11 +1540,14 @@ class AccountingSlipBridgeTests(unittest.TestCase):
                 return_value={
                     "akson_called": True,
                     "parsed": {"reference_no": "SYNTHETIC-DIAGNOSTIC-001"},
+                    "raw_ocr_text": "private synthetic OCR text",
                 },
             ), patch.object(self.module.os, "makedirs"), patch(
                 "builtins.open", opened
             ):
-                self._image_hook()(event, gateway=gateway)
+                result = self._image_hook()(event, gateway=gateway)
+                self.assertNotIn("SYNTHETIC-DIAGNOSTIC-001", result["text"])
+                self.assertNotIn("private synthetic OCR text", result["text"])
 
         entries = [
             json.loads(call.args[0])
@@ -1495,12 +1556,7 @@ class AccountingSlipBridgeTests(unittest.TestCase):
         ]
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0]["error_type"], "ValueError")
-        self.assertLessEqual(len(entries[0]["error_message"]), 160)
-        self.assertIn("handoff rejected", entries[0]["error_message"])
-        truncated = self.module._sanitized_error_message(
-            ValueError("diagnostic " + "word " * 100)
-        )
-        self.assertEqual(len(truncated), 160)
+        self.assertNotIn("error_message", entries[0])
         for sensitive_value in (
             secret_token,
             file_url,
@@ -1508,7 +1564,7 @@ class AccountingSlipBridgeTests(unittest.TestCase):
             telegram_id,
             raw_ocr,
         ):
-            self.assertNotIn(sensitive_value, entries[0]["error_message"])
+            self.assertNotIn(sensitive_value, str(entries[0]))
 
     def test_remote_download_exception_is_redacted_and_fails_closed(self):
         secret_url = "https://example.invalid/slip.jpg?token=secret-value"

@@ -75,6 +75,25 @@ class DuplicateSlipIngressTests(unittest.TestCase):
         )
         self.assertEqual((self.calls, replay.status), (1, "duplicate"))
 
+    def test_cached_result_cannot_attach_to_different_bytes_on_resume(self):
+        original = self.ledger.obtain(
+            tenant_id="tenant-1", message_identity="message-1",
+            source_image_path=self.image, ocr_reader=self.read_ocr,
+        )
+        conn = self.ledger._connect()
+        with conn:
+            conn.execute("UPDATE ocr_ingress SET claim_expires_at=NULL WHERE ingress_id=?",
+                         (original.ingress_id,))
+        conn.close()
+        other = self.image.with_name("different.jpg")
+        other.write_bytes(self.image.read_bytes() + b"changed")
+        with self.assertRaisesRegex(ValueError, "image"):
+            self.ledger.obtain(tenant_id="tenant-1", message_identity="message-1",
+                               source_image_path=other, ocr_reader=self.read_ocr)
+        resumed = self.ledger.obtain(tenant_id="tenant-1", message_identity="message-1",
+                                     source_image_path=self.image, ocr_reader=self.read_ocr)
+        self.assertEqual((resumed.status, self.calls), ("ready", 1))
+
     def test_meter_counts_http_calls_and_no_unconfigured_cost(self):
         from unittest.mock import patch
         bridge = load_module("lekza_ocr_meter", INGRESS_PATH.with_name("__init__.py"))

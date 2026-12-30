@@ -144,6 +144,9 @@ class TelegramTransactionController:
         handoff["platform"] = "telegram"
         return self._flow.begin_or_recover(**handoff)
 
+    def undelivered_prompts(self, tenant_id, **actor):
+        return self._flow.undelivered_prompts(tenant_id, **actor)
+
     def acquire_initial_prompt_delivery(
         self, transaction_id, *, platform, chat_id, telegram_user_id
     ):

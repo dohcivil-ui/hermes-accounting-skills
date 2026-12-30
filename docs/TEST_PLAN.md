@@ -1,5 +1,34 @@
 # Test Plan
 
+## Slip recovery and customer isolation
+
+Use the baseline, dashboard suites and both builds below. The local tests use
+synthetic inputs. They cannot certify a managed installation.
+
+Before each customer rollout, record the release, rollback tag, Hermes and
+adapter versions, test time and results outside Git. Use isolated test books,
+folders, bot identities and signing keys. Never use customer slips for a drill.
+
+1. Start, restart and reload the Telegram adapter while processing a synthetic
+   slip. Verify working buttons on both sides of a reload. Reject an unknown
+   binding. Check that a diagnostic log outage does not interrupt draft creation.
+2. Interrupt the first Telegram send. Verify one draft, no confirmed entry,
+   no OCR details in error messages and no fallback to agent processing.
+   In an isolated live-mode test installation use the owner's private chat to
+   run `/recover` twice. Check that other users, bots and companies get no data.
+   The command retries at most five undelivered drafts and never runs OCR or
+   confirms a transaction. An active delivery lease may delay recovery.
+3. If Telegram accepted a message before its receipt was stored, another card
+   can appear. Confirm both cards and replay the same image. Require one
+   transaction, one Drive file and matching totals in Sheets, Telegram, Mini
+   App and PDF. Check the first scheduled report and restart without resending.
+4. Remove access during an open Mini App detail view. On denial, verify that
+   the dialog, amounts, search and saved browser state disappear. Reopen as
+   the owner and check that only the configured company is visible.
+5. Restore an online backup into a disposable instance. Reconcile newer entries
+   before switching traffic. Stop rollout on any discrepancy, unknown posting
+   status or failed identity check. Never retry an uncertain write blindly.
+
 ## v0.3.1 regression checks
 
 - Use synthetic exact bank aliases on either side of a transfer. Reject partial matches and ambiguous ownership.
