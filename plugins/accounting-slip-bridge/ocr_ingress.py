@@ -255,6 +255,8 @@ class OcrIngressLedger:
                     (tenant_id, content_sha256),
                 ).fetchone()
             if row is not None:
+                if row["state"] == "ready" and row["content_sha256"] != content_sha256:
+                    raise ValueError("Cannot resume OCR with different image bytes")
                 connection.execute(
                     """
                     INSERT OR IGNORE INTO ocr_ingress_message

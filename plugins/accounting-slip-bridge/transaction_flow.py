@@ -28,12 +28,15 @@ DEFAULT_SHEETS_LEASE_SECONDS = 120
 DEFAULT_PROMPT_LEASE_SECONDS = 120
 
 OCR_FIELDS = ("reference_no", "amount", "date", "payer", "payee", "note")
-ACTIVE_STATES = {
+PROMPT_STATES = (
     "waiting_project",
     "waiting_user",
     "waiting_type",
     "waiting_category",
     "waiting_review",
+)
+ACTIVE_STATES = {
+    *PROMPT_STATES,
     "confirmed_intent",
     "drive_pending",
     "drive_uploaded",
@@ -544,6 +547,21 @@ class SQLiteStateStore:
         ).fetchone()
         return self._decode(row) if row is not None else None
 
+    def undelivered_prompts(self, tenant_id, *, platform, chat_id, telegram_user_id):
+        """Only first prompts for the actor's unconfirmed drafts, never save retries."""
+        rows = self._connection.execute(
+            """
+            SELECT transaction_id FROM transaction_state
+            WHERE tenant_id = ? AND platform = ? AND chat_id = ? AND telegram_user_id = ?
+              AND initial_prompt_state IN ('pending', 'delivering')
+              AND initial_prompt_message_id IS NULL
+              AND current_state IN (?, ?, ?, ?, ?)
+            ORDER BY created_at, transaction_id LIMIT 5
+            """,
+            (str(tenant_id), str(platform), str(chat_id), str(telegram_user_id), *PROMPT_STATES),
+        ).fetchall()
+        return [row["transaction_id"] for row in rows]
+
     def list_manual_pending(self, *, platform, chat_id, telegram_user_id):
         rows = self._connection.execute(
             """
@@ -688,7 +706,7 @@ class SQLiteStateStore:
             row = connection.execute(
                 """
                 SELECT platform, chat_id, telegram_user_id,
-                       initial_prompt_state, initial_prompt_owner,
+                       current_state, initial_prompt_state, initial_prompt_owner,
                        initial_prompt_lease_expires_at,
                        initial_prompt_message_id
                 FROM transaction_state WHERE transaction_id = ?
@@ -702,7 +720,8 @@ class SQLiteStateStore:
             if owner != actor:
                 raise AuthorizationError("Transaction actor is not authorized")
             if (
-                row["initial_prompt_state"] == "delivered"
+                row["current_state"] not in PROMPT_STATES
+                or row["initial_prompt_state"] == "delivered"
                 or row["initial_prompt_message_id"]
             ):
                 connection.commit()
@@ -1378,6 +1397,9 @@ class TransactionFlow:
             platform=platform, chat_id=chat_id,
             telegram_user_id=telegram_user_id, transaction_id=transaction_id,
         )
+
+    def undelivered_prompts(self, tenant_id, **actor):
+        return self._store.undelivered_prompts(tenant_id, **actor)
 
     def acquire_initial_prompt_delivery(
         self,

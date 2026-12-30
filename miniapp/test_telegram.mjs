@@ -36,11 +36,11 @@ test('live dashboard resumes in the current month, retains good totals on outage
  dialog.open=true
  await events.focus()
  dialog.open=false
- assert.equal(calls,1)
+ assert.equal(calls,2)
  data.rows.push({id:'abc',ref:'LK-00000001',date:new Date(Date.now()+7*3600000).toISOString().slice(0,8)+'01',
    confirmed:true,project:'a',amount:1234560,type:'expense',category:'labor'})
  await Promise.all([events.activated(),events.visibilitychange()])
- assert.equal(calls,2)
+ assert.equal(calls,3)
  assert.match(main.innerHTML,/฿12,345\.60/)
  status=503
  await tick()
@@ -49,11 +49,21 @@ test('live dashboard resumes in the current month, retains good totals on outage
  status=200
  await tick()
  assert.doesNotMatch(main.innerHTML,/ยอดยังไม่อัปเดต/)
+ dialog.innerHTML='Site A'
+ dialog.open=true
+ dialog.close=()=>{dialog.open=false}
+ runInNewContext("current=source[0];page='list';query='Site A'",ctx)
  status=403
  await tick()
  await tick()
- assert.equal(calls,5)
+ assert.equal(calls,6)
+ assert.equal(dialog.open,false)
+ assert.equal(dialog.innerHTML,'')
+ assert.equal(runInNewContext("source.length+rows.length+Object.keys(names).length+Object.keys(companies).length",ctx),0)
+ assert.equal(runInNewContext("!!(current||query||version||lastSnapshot)",ctx),false)
+ ctx.render()
  assert.doesNotMatch(main.innerHTML,/฿|Site A/)
+ assert.match(main.innerHTML,/กรุณาเปิด Dashboard อีกครั้ง/)
 })
 test('isolated live build refuses pilot keys, QA and mixed-company data', async t=>{
  const dir=mkdtempSync(join(tmpdir(),'lekza-test-'))

@@ -10,7 +10,7 @@ import threading
 import time
 import types
 import unittest
-from unittest.mock import mock_open, patch
+from unittest.mock import AsyncMock, mock_open, patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -895,6 +895,9 @@ class TelegramTransactionWiringTests(unittest.TestCase):
         self.assertEqual(first["prompt"]["current_state"], "confirmed")
         self.assertEqual(duplicate["prompt"]["current_state"], "confirmed")
         self.assertEqual(self.pipeline.calls, 1)
+        self.assertEqual(self.controller.undelivered_prompts("tenant-test", **self.actor), [])
+        self.assertIsNone(self.controller.acquire_initial_prompt_delivery(
+            self.record["transaction_id"], **self.actor))
 
     def test_prompt_crash_before_telegram_send_is_retryable(self):
         transaction_id = self.record["transaction_id"]
@@ -1584,6 +1587,172 @@ class TelegramTransactionWiringTests(unittest.TestCase):
         self.assertEqual(durable["reference_no"], "REGISTERED-HANDLER-REFERENCE")
         self.assertFalse(durable["needs_reference"])
         self.assertEqual(len(replies), 1)
+
+    def test_managed_reload_keeps_bound_adapter_without_trusting_new_class(self):
+        plugin = load_module("lekza_reload_test", PLUGIN_PATH)
+        name = "hermes_plugins.platforms__telegram.adapter"
+        mod = types.ModuleType(name)
+
+        class Adapter:
+            async def _handle_callback_query(self, update, context):
+                pass
+
+            async def _handle_text_message(self, update, context):
+                pass
+
+        Adapter.__module__ = name
+        mod.TelegramAdapter = Adapter
+        adapter = Adapter()
+        callback = types.SimpleNamespace(callback=adapter._handle_callback_query)
+        text = types.SimpleNamespace(callback=adapter._handle_text_message)
+        adapter._app = types.SimpleNamespace(handlers={0: [callback, text]})
+        gateway = types.SimpleNamespace(adapters={"telegram": adapter})
+        with patch.dict(sys.modules, {name: mod}):
+            self.assertTrue(plugin._patch_loaded_adapter())
+            # The running object survives while Hermes replaces the module.
+            mod.TelegramAdapter = type("Replacement", (), {})
+            self.assertIs(plugin._telegram_adapter(gateway), adapter)
+            self.assertIs(callback.callback.__func__, Adapter._handle_callback_query)
+            self.assertIs(text.callback.__func__, Adapter._handle_text_message)
+            self.assertFalse(hasattr(mod.TelegramAdapter, plugin._PATCH_ATTR))
+            self.assertGreaterEqual(plugin._registered_handler_counts()["callback"], 1)
+            adapter.send_lekza_transaction_prompt = Adapter().send_lekza_transaction_prompt
+            with self.assertRaises(plugin.AdapterCompatibilityError):
+                plugin._telegram_adapter(gateway)
+            gateway.adapters["telegram"] = type("Unrelated", (Adapter,), {"__module__": name})()
+            with self.assertRaises(plugin.AdapterCompatibilityError):
+                plugin._telegram_adapter(gateway)
+
+    def test_undelivered_recovery_is_actor_tenant_and_state_scoped(self):
+        tid = self.record["transaction_id"]
+        pending = self.controller.undelivered_prompts
+        self.assertEqual(pending("tenant-test", **self.actor), [tid])
+        self.assertEqual(pending("other-company", **self.actor), [])
+        for key in ("chat_id", "telegram_user_id", "platform"):
+            self.assertEqual(pending("tenant-test", **{**self.actor, key: "other"}), [])
+        claim = self.controller.acquire_initial_prompt_delivery(tid, **self.actor)
+        self.assertIsNone(self.controller.acquire_initial_prompt_delivery(tid, **self.actor))
+        self.controller.complete_initial_prompt(claim, message_id="42", **self.actor)
+        self.assertEqual(pending("tenant-test", **self.actor), [])
+        self.assertEqual(self.pipeline.calls, 0)
+
+    def test_recover_retries_notification_only_once_for_authorized_owner(self):
+        plugin = load_module("lekza_recover_owner", PLUGIN_PATH)
+        plugin._set_controller_for_tests(self.controller)
+        send = AsyncMock(side_effect=[TimeoutError("private"), types.SimpleNamespace(message_id=42)])
+        class Adapter:
+            async def _handle_text_message(self, update, context):
+                pass
+            async def _handle_callback_query(self, update, context):
+                pass
+            async def send_lekza_transaction_prompt(self, *args):
+                return await send(*args)
+
+        adapter = Adapter()
+        adapter._bot = types.SimpleNamespace(id=3000)
+        plugin._PATCHED[Adapter] = {key: getattr(Adapter, key) for key in (
+            "_handle_text_message", "_handle_callback_query", "send_lekza_transaction_prompt")}
+        message = types.SimpleNamespace(reply_text=AsyncMock())
+
+        def recover():
+            asyncio.run(plugin._recover_prompts(adapter, message, "1001", "2002"))
+
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "3001:fake",
+                                     "LEKZA_TENANT_ID": "tenant-test"}, clear=True), \
+                patch.object(plugin, "_menu_owner") as owner, \
+                patch.object(plugin, "_live_company", return_value=True):
+            recover()  # wrong bot
+            adapter._bot.id = 3001
+            owner.side_effect = PermissionError()
+            recover()
+            send.assert_not_awaited()
+            message.reply_text.assert_not_awaited()
+            owner.side_effect = None
+            adapter.send_lekza_transaction_prompt = Adapter().send_lekza_transaction_prompt
+            with patch.object(self.controller, "acquire_initial_prompt_delivery") as claim:
+                recover()
+                claim.assert_not_called()
+            send.assert_not_awaited()
+            del adapter.send_lekza_transaction_prompt
+            with self.assertLogs(plugin._LOG, level="ERROR") as logs:
+                recover()
+            self.assertNotIn("private", str(logs.output))
+            recover()
+            recover()
+        self.assertEqual(send.await_count, 2)
+        send.assert_awaited_with("1001", self.record["transaction_id"], "2002", None)
+        self.assertEqual(self.controller.undelivered_prompts("tenant-test", **self.actor), [])
+        self.assertEqual(self.pipeline.calls, 0)
+
+    def test_reload_repairs_new_instance_and_rejects_unregistered_marker(self):
+        plugin = load_module("lekza_recover_replacement", PLUGIN_PATH)
+        name = "hermes_plugins.platforms__telegram.adapter"
+        mod = types.ModuleType(name)
+        def new_adapter():
+            class Adapter:
+                async def _handle_text_message(self, update, context):
+                    pass
+                async def _handle_callback_query(self, update, context):
+                    pass
+                async def _handle_command(self, update, context):
+                    raise AssertionError("should not delegate recovery")
+            Adapter.__module__ = name
+            mod.TelegramAdapter = Adapter
+            obj = Adapter()
+            obj._app = types.SimpleNamespace(handlers={0: [
+                types.SimpleNamespace(callback=obj._handle_command),
+                types.SimpleNamespace(callback=obj._handle_callback_query)]})
+            return obj
+
+        with patch.dict(sys.modules, {name: mod}), patch.dict(os.environ, {"LEKZA_RUNTIME_ENV": "staging"}):
+            original = new_adapter()
+            plugin._patch_loaded_adapter()
+            replacement = new_adapter()
+            plugin._repair_reloaded_adapters()
+            command, callback = replacement._app.handlers[0]
+            self.assertEqual(callback.callback, replacement._handle_callback_query)
+            message = types.SimpleNamespace(chat_id=123, from_user=types.SimpleNamespace(id=123), text="/recover")
+            with patch.object(plugin, "_recover_prompts", new_callable=AsyncMock) as recover:
+                asyncio.run(command.callback(types.SimpleNamespace(message=message), None))
+                recover.assert_awaited_once_with(replacement, message, "123", "123")
+            self.assertIn(type(original), plugin._PATCHED)
+            plugin.__spec__.loader.exec_module(plugin)
+            gateway = types.SimpleNamespace(adapters={"telegram": replacement})
+            self.assertIs(plugin._telegram_adapter(gateway), replacement)
+            plugin._PATCHED.clear()
+            with self.assertRaises(plugin.AdapterCompatibilityError):
+                plugin._telegram_adapter(gateway)
+
+    def test_failed_adapter_leaves_one_recoverable_draft(self):
+        plugin = load_module("lekza_recover_test", PLUGIN_PATH)
+        plugin._set_controller_for_tests(self.controller)
+        gateway = types.SimpleNamespace(adapters={"telegram": types.SimpleNamespace()})
+        event = types.SimpleNamespace(source=types.SimpleNamespace(
+            platform="telegram", chat_id="1001", user_id="2002", thread_id=None),
+            message_id="synthetic-recover")
+        data = dict(source_image_path=str(self.slip),
+                    ocr_result={"parsed": {"reference_no": "RELOAD-TEST", "amount": "12.00"}})
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "3001:fake"}, clear=True), \
+                patch.object(plugin, "_live_company", return_value=True), \
+                patch.object(plugin, "_validate_staging_actor"), \
+                patch.object(self.controller, "begin_from_ocr") as begin:
+            with self.assertRaises(PermissionError):
+                plugin.handoff_ocr_result(event, gateway, None, **data)
+            begin.assert_not_called()
+        with patch.dict(os.environ, {"LEKZA_RUNTIME_ENV": "production"}, clear=True):
+            one = plugin.handoff_ocr_result(event, gateway, None, **data)
+            two = plugin.handoff_ocr_result(event, gateway, None, **data)
+            adapter = types.SimpleNamespace(send_lekza_transaction_prompt=AsyncMock(
+                side_effect=TimeoutError("private data")))
+            with patch.object(plugin, "_telegram_adapter", return_value=adapter):
+                three = plugin.handoff_ocr_result(event, gateway, None, **data)
+                self.assertTrue(three["delivery_pending"])
+                self.assertEqual(three["transaction"]["transaction_id"], one["transaction"]["transaction_id"])
+        self.assertTrue(one["delivery_pending"])
+        tid = one["transaction"]["transaction_id"]
+        self.assertEqual(two["transaction"]["transaction_id"], tid)
+        self.assertEqual(self.controller.undelivered_prompts("1001", **self.actor), [tid])
+        self.assertEqual(self.pipeline.calls, 0)
 
     def test_plugin_registration_rebinds_handlers_captured_before_patch(self):
         original_calls = []
