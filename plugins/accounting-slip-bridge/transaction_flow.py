@@ -28,12 +28,15 @@ DEFAULT_SHEETS_LEASE_SECONDS = 120
 DEFAULT_PROMPT_LEASE_SECONDS = 120
 
 OCR_FIELDS = ("reference_no", "amount", "date", "payer", "payee", "note")
-ACTIVE_STATES = {
+PROMPT_STATES = (
     "waiting_project",
     "waiting_user",
     "waiting_type",
     "waiting_category",
     "waiting_review",
+)
+ACTIVE_STATES = {
+    *PROMPT_STATES,
     "confirmed_intent",
     "drive_pending",
     "drive_uploaded",
@@ -552,11 +555,10 @@ class SQLiteStateStore:
             WHERE tenant_id = ? AND platform = ? AND chat_id = ? AND telegram_user_id = ?
               AND initial_prompt_state IN ('pending', 'delivering')
               AND initial_prompt_message_id IS NULL
-              AND current_state IN ('waiting_project', 'waiting_user', 'waiting_type',
-                                    'waiting_category', 'waiting_review')
+              AND current_state IN (?, ?, ?, ?, ?)
             ORDER BY created_at, transaction_id LIMIT 5
             """,
-            (str(tenant_id), str(platform), str(chat_id), str(telegram_user_id)),
+            (str(tenant_id), str(platform), str(chat_id), str(telegram_user_id), *PROMPT_STATES),
         ).fetchall()
         return [row["transaction_id"] for row in rows]
 
@@ -718,7 +720,7 @@ class SQLiteStateStore:
             if owner != actor:
                 raise AuthorizationError("Transaction actor is not authorized")
             if (
-                not row["current_state"].startswith("waiting_")
+                row["current_state"] not in PROMPT_STATES
                 or row["initial_prompt_state"] == "delivered"
                 or row["initial_prompt_message_id"]
             ):

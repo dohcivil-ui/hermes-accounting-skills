@@ -1640,8 +1640,18 @@ class TelegramTransactionWiringTests(unittest.TestCase):
         plugin = load_module("lekza_recover_owner", PLUGIN_PATH)
         plugin._set_controller_for_tests(self.controller)
         send = AsyncMock(side_effect=[TimeoutError("private"), types.SimpleNamespace(message_id=42)])
-        adapter = types.SimpleNamespace(_bot=types.SimpleNamespace(id=3000),
-                                        send_lekza_transaction_prompt=send)
+        class Adapter:
+            async def _handle_text_message(self, update, context):
+                pass
+            async def _handle_callback_query(self, update, context):
+                pass
+            async def send_lekza_transaction_prompt(self, *args):
+                return await send(*args)
+
+        adapter = Adapter()
+        adapter._bot = types.SimpleNamespace(id=3000)
+        plugin._PATCHED[Adapter] = {key: getattr(Adapter, key) for key in (
+            "_handle_text_message", "_handle_callback_query", "send_lekza_transaction_prompt")}
         message = types.SimpleNamespace(reply_text=AsyncMock())
 
         def recover():
@@ -1658,6 +1668,12 @@ class TelegramTransactionWiringTests(unittest.TestCase):
             send.assert_not_awaited()
             message.reply_text.assert_not_awaited()
             owner.side_effect = None
+            adapter.send_lekza_transaction_prompt = Adapter().send_lekza_transaction_prompt
+            with patch.object(self.controller, "acquire_initial_prompt_delivery") as claim:
+                recover()
+                claim.assert_not_called()
+            send.assert_not_awaited()
+            del adapter.send_lekza_transaction_prompt
             with self.assertLogs(plugin._LOG, level="ERROR") as logs:
                 recover()
             self.assertNotIn("private", str(logs.output))
@@ -1667,6 +1683,45 @@ class TelegramTransactionWiringTests(unittest.TestCase):
         send.assert_awaited_with("1001", self.record["transaction_id"], "2002", None)
         self.assertEqual(self.controller.undelivered_prompts("tenant-test", **self.actor), [])
         self.assertEqual(self.pipeline.calls, 0)
+
+    def test_reload_repairs_new_instance_and_rejects_unregistered_marker(self):
+        plugin = load_module("lekza_recover_replacement", PLUGIN_PATH)
+        name = "hermes_plugins.platforms__telegram.adapter"
+        mod = types.ModuleType(name)
+        def new_adapter():
+            class Adapter:
+                async def _handle_text_message(self, update, context):
+                    pass
+                async def _handle_callback_query(self, update, context):
+                    pass
+                async def _handle_command(self, update, context):
+                    raise AssertionError("should not delegate recovery")
+            Adapter.__module__ = name
+            mod.TelegramAdapter = Adapter
+            obj = Adapter()
+            obj._app = types.SimpleNamespace(handlers={0: [
+                types.SimpleNamespace(callback=obj._handle_command),
+                types.SimpleNamespace(callback=obj._handle_callback_query)]})
+            return obj
+
+        with patch.dict(sys.modules, {name: mod}), patch.dict(os.environ, {"LEKZA_RUNTIME_ENV": "staging"}):
+            original = new_adapter()
+            plugin._patch_loaded_adapter()
+            replacement = new_adapter()
+            plugin._repair_reloaded_adapters()
+            command, callback = replacement._app.handlers[0]
+            self.assertEqual(callback.callback, replacement._handle_callback_query)
+            message = types.SimpleNamespace(chat_id=123, from_user=types.SimpleNamespace(id=123), text="/recover")
+            with patch.object(plugin, "_recover_prompts", new_callable=AsyncMock) as recover:
+                asyncio.run(command.callback(types.SimpleNamespace(message=message), None))
+                recover.assert_awaited_once_with(replacement, message, "123", "123")
+            self.assertIn(type(original), plugin._PATCHED)
+            plugin.__spec__.loader.exec_module(plugin)
+            gateway = types.SimpleNamespace(adapters={"telegram": replacement})
+            self.assertIs(plugin._telegram_adapter(gateway), replacement)
+            plugin._PATCHED.clear()
+            with self.assertRaises(plugin.AdapterCompatibilityError):
+                plugin._telegram_adapter(gateway)
 
     def test_failed_adapter_leaves_one_recoverable_draft(self):
         plugin = load_module("lekza_recover_test", PLUGIN_PATH)

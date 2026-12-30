@@ -23,8 +23,13 @@ _TELEGRAM_MODULES = (
     "hermes_plugins.telegram_platform.adapter",
     "plugins.platforms.telegram.adapter",
 )
-_PATCH_LOCK = threading.RLock()
-_PATCHED = weakref.WeakKeyDictionary()
+# In-place plugin reload retains our verified class registry. A fresh plugin
+# module cannot inherit trust from a marker on an adapter it did not patch.
+_PATCH_LOCK = globals().get("_PATCH_LOCK") or threading.RLock()
+if "_PATCHED" not in globals():
+    _PATCHED = weakref.WeakKeyDictionary()
+_OBSERVED_ADAPTERS = ()
+_WATCH = globals().get("_WATCH")
 _CONTROLLER = None
 _INGRESS_LEDGER = None
 _CONTROLLER_LOCK = threading.Lock()
@@ -420,15 +425,20 @@ async def _show_prompt(mod, query, prompt):
 async def _recover_prompts(adapter, message, chat, user):
     """Retry the notification only. Never call OCR, transitions or the save pipeline."""
     try:
-        _menu_owner(chat, user)
-        if not _live_company():
+        if not _company_menu():
             return
+        _menu_owner(chat, user)
         expected = os.environ["TELEGRAM_BOT_TOKEN"].split(":", 1)[0]
         if str(adapter._bot.id) != expected:
             return
+        _validate_bindings(adapter)
+    except Exception as exc:
+        _LOG.warning("Lekza recovery unavailable: %s", type(exc).__name__)
+        return
+    try:
         actor = dict(platform="telegram", chat_id=chat, telegram_user_id=user)
         controller = _controller_from_environment()
-        tenant = os.environ["LEKZA_TENANT_ID"]
+        tenant = os.environ.get("LEKZA_TENANT_ID") or chat
         pending = await asyncio.to_thread(controller.undelivered_prompts, tenant, **actor)
         delivered = False
         for tid in pending:
@@ -469,6 +479,8 @@ def _patch_module_locked(mod_name, *, strict):
         return False
     _validate_adapter_class(adapter_cls)
     if vars(adapter_cls).get(_PATCH_ATTR, False):
+        if adapter_cls not in _PATCHED:
+            raise AdapterCompatibilityError("Unverified Telegram patch. Restart gateway")
         return True
     original_callback = getattr(adapter_cls, "_handle_callback_query", None)
     original_text = getattr(adapter_cls, "_handle_text_message", None)
@@ -497,6 +509,8 @@ def _patch_module_locked(mod_name, *, strict):
         command = raw.lower()
         chat = str(getattr(message, "chat_id", None) or "")
         user = str(getattr(getattr(message, "from_user", None), "id", None) or "")
+        if _company_menu() and command == "/recover":
+            return await _recover_prompts(self, message, chat, user)
         live = _live_company()
         menu = _company_menu() and (command in ("/start", "/menu") or
                 (not live and command == "/start@lekza_hermes_staging_bot"))
@@ -507,8 +521,6 @@ def _patch_module_locked(mod_name, *, strict):
                 if live:
                     return
                 return await _original(self, update, context)
-        if _live_company() and command == "/recover":
-            return await _recover_prompts(self, message, chat, user)
         if _company_menu() and (raw == "/job" or raw.startswith(("/job ", "/start job_"))):
             return await job_command(message, raw)
         if menu:
@@ -605,7 +617,7 @@ def _patch_module_locked(mod_name, *, strict):
             bool(text),
         )
         if text:
-            if live and text.strip().lower() == "/recover":
+            if _company_menu() and text.strip().lower() == "/recover":
                 return await _recover_prompts(self, message, str(chat_id_value), str(user_id_value))
             if _company_menu() and (text == "/job" or text.startswith(("/job ", "/start job_"))):
                 return await job_command(message, text)
@@ -716,15 +728,14 @@ def _patch_module_locked(mod_name, *, strict):
         setattr(adapter_cls, "_handle_command", handle_command)
     setattr(adapter_cls, "send_lekza_transaction_prompt", send_lekza_transaction_prompt)
     setattr(adapter_cls, _PATCH_ATTR, True)
-    if mod_name in _TELEGRAM_MODULES:
-        methods = {
-            "_handle_text_message": handle_text,
-            "_handle_callback_query": handle_callback,
-            "send_lekza_transaction_prompt": send_lekza_transaction_prompt,
-        }
-        if vars(adapter_cls).get("_handle_command") is handle_command:
-            methods["_handle_command"] = handle_command
-        _PATCHED[adapter_cls] = methods
+    methods = {
+        "_handle_text_message": handle_text,
+        "_handle_callback_query": handle_callback,
+        "send_lekza_transaction_prompt": send_lekza_transaction_prompt,
+    }
+    if vars(adapter_cls).get("_handle_command") is handle_command:
+        methods["_handle_command"] = handle_command
+    _PATCHED[adapter_cls] = methods
     return True
 
 
@@ -740,7 +751,20 @@ def _patch_loaded_adapter():
 
 def _known_adapter_classes():
     with _PATCH_LOCK:
-        return set(_PATCHED)
+        return {cls for cls in _PATCHED if cls.__module__ in _TELEGRAM_MODULES}
+
+
+def _validate_bindings(adapter):
+    """Only accept the exact handlers installed by this plugin on this instance."""
+    with _PATCH_LOCK:
+        expected = _PATCHED.get(type(adapter))
+        if not expected:
+            raise AdapterCompatibilityError("Unregistered Telegram adapter")
+        for name, fn in expected.items():
+            bound = getattr(adapter, name, None)
+            if (getattr(bound, "__self__", None) is not adapter
+                    or getattr(bound, "__func__", None) is not fn):
+                raise AdapterCompatibilityError("Unexpected Telegram method binding")
 
 
 def _rebind_loaded_adapter_instances():
@@ -752,7 +776,12 @@ def _rebind_loaded_adapter_instances():
     for candidate in gc.get_objects():
         if type(candidate) not in adapter_classes:
             continue
-        counts = _rebind_registered_handlers(candidate)
+        try:
+            _validate_bindings(candidate)
+            counts = _rebind_registered_handlers(candidate)
+        except AdapterCompatibilityError:
+            _LOG.error("Lekza ignored incompatible Telegram handler")
+            continue
         rebound["text"] += counts["text"]
         rebound["callback"] += counts["callback"]
     return rebound
@@ -783,6 +812,19 @@ def _registered_handler_counts():
     return counts
 
 
+def _repair_reloaded_adapters():
+    """Only scan existing instances when the managed adapter classes change."""
+    global _OBSERVED_ADAPTERS
+    with _PATCH_LOCK:
+        current = tuple(getattr(sys.modules.get(name), "TelegramAdapter", None)
+                        for name in _TELEGRAM_MODULES)
+        if current == _OBSERVED_ADAPTERS:
+            return
+        _patch_loaded_adapter()
+        _rebind_loaded_adapter_instances()
+        _OBSERVED_ADAPTERS = current
+
+
 def _watch_for_registered_handlers():
     deadline = time.monotonic() + _STARTUP_REBIND_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
@@ -795,17 +837,31 @@ def _watch_for_registered_handlers():
                 counts["text"],
                 counts["callback"],
             )
-            return
+            break
         time.sleep(0.1)
-    _LOG.error("Lekza Telegram startup handler rebind timed out")
+    else:
+        _LOG.error("Lekza Telegram startup handler rebind timed out")
+    owner = sys.modules.get(__name__)
+    while owner and sys.modules.get("lekza_accounting_transaction_buttons") is owner:
+        time.sleep(2)
+        if sys.modules.get("lekza_accounting_transaction_buttons") is not owner:
+            break
+        try:
+            _repair_reloaded_adapters()
+        except Exception as exc:
+            _LOG.error("Lekza Telegram reload check failed: %s", type(exc).__name__)
 
 
 def _start_registered_handler_watch():
+    global _WATCH
+    if _WATCH is not None and _WATCH.is_alive():
+        return _WATCH
     thread = threading.Thread(
         target=_watch_for_registered_handlers,
         name="lekza-telegram-handler-rebind",
         daemon=True,
     )
+    _WATCH = thread
     thread.start()
     return thread
 
@@ -861,16 +917,11 @@ def _telegram_adapter(gateway):
                 module = sys.modules.get(cls.__module__)
                 if getattr(module, "TelegramAdapter", None) is cls:
                     _patch_module(cls.__module__, strict=True)
-                elif cls not in _PATCHED:
+                elif cls.__module__ not in _TELEGRAM_MODULES or cls not in _PATCHED:
                     raise AdapterCompatibilityError(
                         "Loaded Telegram adapter class cannot be resolved to its module"
                     )
-                # A managed module can change while its original adapter is polling.
-                # Check the binding on the running instance even after such a reload.
-                for name, fn in _PATCHED.get(cls, {}).items():
-                    bound = getattr(adapter, name, None)
-                    if getattr(bound, "__self__", None) is not adapter or getattr(bound, "__func__", None) is not fn:
-                        raise AdapterCompatibilityError("Unexpected Telegram method binding")
+                _validate_bindings(adapter)
             _rebind_registered_handlers(adapter)
             return adapter
     raise AdapterCompatibilityError("Gateway has no loaded Telegram adapter")
@@ -1063,7 +1114,7 @@ def register(ctx):
         if hasattr(platform, "value"):
             platform = platform.value
         if str(platform or "").lower() == "telegram":
-            _patch_loaded_adapter()
+            _repair_reloaded_adapters()
         return None
 
     ctx.register_hook("pre_gateway_dispatch", pre_gateway_dispatch)

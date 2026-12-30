@@ -14,7 +14,7 @@ folders, bot identities and signing keys. Never use customer slips for a drill.
    binding. Check that a diagnostic log outage does not interrupt draft creation.
 2. Interrupt the first Telegram send. Verify one draft, no confirmed entry,
    no OCR details in error messages and no fallback to agent processing.
-   In an isolated live-mode test installation use the owner's private chat to
+   In Staging and in an isolated live-mode test use the owner's private chat to
    run `/recover` twice. Check that other users, bots and companies get no data.
    The command retries at most five undelivered drafts and never runs OCR or
    confirms a transaction. An active delivery lease may delay recovery.

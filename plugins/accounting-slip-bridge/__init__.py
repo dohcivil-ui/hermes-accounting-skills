@@ -476,7 +476,7 @@ def _telegram_bot_id(gateway):
 def _authorize_runtime_actor(source, gateway):
     guard = _staging_guard()
     mode = guard.validate_runtime_environment()
-    if mode == "production" and ("LEKZA_LIVE_COMPANY" in os.environ or Path("/data/lekza-live").exists()):
+    if mode == "production" and _live_runtime():
         spec = importlib.util.spec_from_file_location("lekza_live", Path(__file__).with_name("company_pilot.py"))
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -886,7 +886,7 @@ def call_akson_ocr(image_path_or_url):
 
 def _duplicate_ingress_response(outcome, gateway, source):
     status = getattr(outcome, "status", "failed")
-    if _live_runtime():
+    if _private_company_runtime():
         notices = {
             "duplicate": "พบสลิปเดิมแล้ว กรุณาตรวจรายการล่าสุดหรือพิมพ์ /recover หากยังไม่ได้รับปุ่มยืนยัน",
             "processing": "กำลังตรวจสลิปนี้อยู่ กรุณารอสักครู่และอย่าส่งซ้ำ",
@@ -927,12 +927,20 @@ def _live_runtime():
     )
 
 
+def _private_company_runtime():
+    return _live_runtime() or (
+        os.environ.get("LEKZA_RUNTIME_ENV") == "staging"
+        and os.environ.get("LEKZA_STAGING_DATA_ROOT") == "/data/lekza-staging"
+        and Path("/data/lekza-staging/state/company-books.json").is_file()
+    )
+
+
 def _handoff_notice(gateway, source, *, pending):
     """Never forward failed OCR fields or the live attachment to the agent."""
     text = ("เก็บร่างไว้แล้ว แต่ยังตรวจการส่งปุ่มไม่ได้ หากไม่มีการ์ดในแชท พิมพ์ /recover กรุณาอย่าส่งสลิปซ้ำ"
             if pending else
             "ยังตรวจสอบสถานะสลิปไม่ได้ กรุณาแจ้งผู้ดูแล อย่าส่งสลิปซ้ำหรือบันทึกซ้ำ")
-    if not _live_runtime():
+    if not _private_company_runtime():
         return {"action": "rewrite", "text": text}
     return _private_notice(gateway, source, text)
 
@@ -1224,7 +1232,7 @@ def register(ctx):
                     if handoff.get("delivery_pending"):
                         return _handoff_notice(gateway, source, pending=True)
                     task = handoff.get("task")
-                    if task is not None and _live_runtime():
+                    if task is not None and _private_company_runtime():
                         def notify_failure(done):
                             if not done.cancelled() and done.exception() is not None:
                                 _handoff_notice(gateway, source, pending=True)
