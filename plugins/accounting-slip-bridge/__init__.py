@@ -41,6 +41,11 @@ _REFERENCE_TEXT_PATTERNS = (
         r"(?m)(?:รหัสอ้างอิง|หมายเลขอ้างอิง|เลขที่รายการ)\s*[:：#-]?\s*"
         r"([A-Za-z0-9][A-Za-z0-9._/-]{2,127})"
     ),
+    # A blank field must not consume an amount or date from the next row.
+    re.compile(
+        r"เลขที่อ้างอิง[ \t]*[:：#-]?[ \t]*"
+        r"([A-Za-z0-9][A-Za-z0-9._/-]{2,127})(?=\s|$|\|)"
+    ),
 )
 _AKSON_AMOUNT_EXTRACTION_URL = (
     "https://backend.aksonocr.com/api/v1/key-extract"

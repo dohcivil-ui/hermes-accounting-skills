@@ -72,6 +72,16 @@ class AksonOcrShapeCaptureTests(unittest.TestCase):
             {"thai", "english"},
         )
 
+    def test_thai_reference_number_is_redacted(self):
+        evidence = self.tool.capture_shape({
+            "pages": [{"markdown": "**เลขที่อ้างอิง:** SYNTHETIC-123456"}],
+        })
+        self.assertNotIn("SYNTHETIC", json.dumps(evidence))
+        shapes = evidence["markdown_reference_shapes"]
+        self.assertEqual(len(shapes), 1)
+        self.assertEqual(shapes[0]["label_language"], "thai")
+        self.assertEqual(shapes[0]["value"], "<REFERENCE_NO>")
+
     def test_unlabeled_numbers_do_not_create_reference_metadata(self):
         evidence = self.tool.capture_shape({
             "pages": [{"markdown": "วันที่: 2026-09-01\nจำนวนเงิน: 1.00"}],

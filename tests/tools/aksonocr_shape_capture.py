@@ -52,7 +52,7 @@ NUMERIC_VALUE = re.compile(r"(?<!\d)\d{5,}(?!\d)")
 MARKDOWN_REFERENCE = re.compile(
     r"(?im)"
     r"(?P<label_marker>\*{1,3}|_{1,3})?"
-    r"(?P<label>หมายเลขอ้างอิง|รหัสอ้างอิง|เลขที่รายการ|"
+    r"(?P<label>หมายเลขอ้างอิง|รหัสอ้างอิง|เลขที่รายการ|เลขที่อ้างอิง|"
     r"reference\s*(?:\*{1,3}|_{1,3})?\s*(?:no|number)|"
     r"ref\s*(?:\*{1,3}|_{1,3})?\s*(?:no|number)|reference|ref)"
     r"(?P<label_close>\*{1,3}|_{1,3})?"

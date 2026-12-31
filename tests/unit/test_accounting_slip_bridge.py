@@ -1356,6 +1356,27 @@ class AccountingSlipBridgeTests(unittest.TestCase):
                 )
                 self.assertEqual(normalized["parsed"]["reference_no"], expected)
 
+    def test_akson_thai_reference_number_label(self):
+        reference = "202612309876543201"
+        for text in (
+            f"เลขที่อ้างอิง {reference}",
+            f"**เลขที่อ้างอิง:** **{reference}**",
+            f"เลขที่บัญชี 111222333\nเลขที่อ้างอิง：{reference}",
+        ):
+            with self.subTest(text=text):
+                result = self.module._normalize_ocr_result_for_handoff({
+                    "parsed": {"amount": 1250.50}, "raw_ocr_text": text,
+                })
+                self.assertEqual(result["parsed"]["reference_no"], reference)
+
+    def test_empty_thai_reference_does_not_take_account_or_next_row_amount(self):
+        for text in ("เลขที่บัญชี 111222333", "เลขที่อ้างอิง:\n1250.50 บาท"):
+            with self.subTest(text=text):
+                result = self.module._normalize_ocr_result_for_handoff({
+                    "parsed": {"amount": 1250.50}, "raw_ocr_text": text,
+                })
+                self.assertNotIn("reference_no", result["parsed"])
+
     def test_ocr_normalization_handles_aksonocr_markdown_reference_fixture(self):
         fixture = json.loads(
             MARKDOWN_REFERENCE_FIXTURE.read_text(encoding="utf-8")
