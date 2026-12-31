@@ -31,20 +31,19 @@ _MARKDOWN_EMPHASIS_OPEN_PATTERN = re.compile(
 _MARKDOWN_EMPHASIS_CLOSE_PATTERN = re.compile(
     r"(?<=\S)(?:\*{1,3}|_{1,3})(?!\w)"
 )
+_REFERENCE_TOKEN = r"([A-Za-z0-9][A-Za-z0-9._/-]{2,127})"
+_THAI_REFERENCE_ROW = re.compile(
+    r"(?m)^[ \t|]*(?:[-*+•][ \t]+)?เลขที่อ้างอิง[ \t]*[:：#-]?[ \t]*([^\r\n|]*)"
+)
 _REFERENCE_TEXT_PATTERNS = (
     re.compile(
         r"(?im)\b(?:reference|ref(?!erence))(?:\s*(?:no|number))?"
         r"\s*[:#-]?\s*"
-        r"([A-Za-z0-9][A-Za-z0-9._/-]{2,127})"
+        + _REFERENCE_TOKEN
     ),
     re.compile(
         r"(?m)(?:รหัสอ้างอิง|หมายเลขอ้างอิง|เลขที่รายการ)\s*[:：#-]?\s*"
-        r"([A-Za-z0-9][A-Za-z0-9._/-]{2,127})"
-    ),
-    # A blank field must not consume an amount or date from the next row.
-    re.compile(
-        r"เลขที่อ้างอิง[ \t]*[:：#-]?[ \t]*"
-        r"([A-Za-z0-9][A-Za-z0-9._/-]{2,127})(?=\s|$|\|)"
+        + _REFERENCE_TOKEN
     ),
 )
 _AKSON_AMOUNT_EXTRACTION_URL = (
@@ -144,6 +143,19 @@ def _reference_from_text(ocr_result):
         normalized_text = _MARKDOWN_EMPHASIS_CLOSE_PATTERN.sub(
             "", normalized_text
         )
+        # Parse the entire Thai field before "REF" inside its value can be
+        # mistaken for an English label. Leave uncertain rows for manual entry.
+        rows = {row.strip() for row in _THAI_REFERENCE_ROW.findall(normalized_text)}
+        if rows:
+            if len(rows) != 1:
+                return None
+            token = rows.pop()
+            if (not re.fullmatch(_REFERENCE_TOKEN, token)
+                    or token.casefold() in {"n/a", "none", "null", "unknown"}
+                    or re.fullmatch(r"\d+\.\d{1,2}", token)
+                    or re.fullmatch(r"\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}", token)):
+                return None
+            return _structured_reference(token)
         for pattern in _REFERENCE_TEXT_PATTERNS:
             match = pattern.search(normalized_text)
             if match:
@@ -345,7 +357,7 @@ def _add_labeled_text_fields(parsed, ocr_result):
                 value = match.group(1).strip()
                 if not value and index + 1 < len(lines):
                     value = lines[index + 1]
-                    if label_start.match(value):
+                    if label_start.match(value) or _THAI_REFERENCE_ROW.match(value):
                         value = ""
                 if not value or value.rstrip(":：").casefold() in all_labels:
                     values.add(None)
