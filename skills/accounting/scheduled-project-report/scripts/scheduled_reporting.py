@@ -168,7 +168,14 @@ class Report:
     report_type: str
     period: ReportingPeriod
     projects: tuple[ProjectReport, ...]
-    edition: str = ""
+    revision: int = 0
+    history: bool = False
+
+    @property
+    def edition(self):
+        if self.history:
+            return "ย้อนหลัง"
+        return f"ฉบับปรับปรุง {self.revision}" if self.revision else ""
 
     @property
     def income(self):
@@ -268,6 +275,7 @@ def _canonical_money(value):
 def _snapshot(report):
     """Keep aggregates only. Empty new projects must not revise every old report."""
     projects = []
+    active = []
     for project in report.projects:
         projects.append(dict(
             project_id=project.project_id, project_name=project.project_name,
@@ -276,12 +284,19 @@ def _snapshot(report):
             category_expenses={k: _canonical_money(v) for k, v in project.category_expenses.items()},
             payee_expenses={k: _canonical_money(v) for k, v in project.payee_expenses.items()},
         ))
-    active = sorted((p for p in projects if p["count"]), key=lambda p: (p["project_id"], p["project_name"]))
+        if project.count:
+            # Compare published figures, independent of project display names.
+            figures = projects[-1].copy()
+            del figures["project_name"]
+            figures["payee_expenses"] = [(name, _canonical_money(amount))
+                                         for name, amount in project.top_payees[:2]]
+            active.append(figures)
+    active.sort(key=lambda item: item["project_id"])
     digest = hashlib.sha256(json.dumps(active, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return digest, json.dumps(projects, ensure_ascii=False)
 
 
-def _restore(period, payload, edition):
+def _restore(period, payload, revision):
     projects = []
     for row in json.loads(payload):
         for name in ("income", "expense"):
@@ -289,7 +304,7 @@ def _restore(period, payload, edition):
         for name in ("category_expenses", "payee_expenses"):
             row[name] = {k: Decimal(v) for k, v in row[name].items()}
         projects.append(ProjectReport(**row))
-    return Report(period.report_type, period, tuple(projects), edition)
+    return Report(period.report_type, period, tuple(projects), revision)
 
 
 def current_month_period(now):
@@ -733,27 +748,26 @@ class ArtifactBuilder:
 
     @staticmethod
     def _suffix(report):
-        if not report.edition:
-            return ""
-        if report.edition == "ย้อนหลัง":
+        if report.history:
             return "-history"
-        match = re.fullmatch(r"ฉบับปรับปรุง ([1-9][0-9]*)", report.edition)
-        if not match:
-            raise ValueError("Unexpected report edition")
-        return "-r" + match[1]
+        return f"-r{report.revision}" if report.revision else ""
 
     def build_html(self, report):
         path = Path(self._transient.name) / f"project-report-{report.period.key}{self._suffix(report)}.html"
         path.write_bytes(render_html(report))
         return path
 
-    def build_monthly_pdf(self, report):
+    def build_monthly_pdf(self, report, *, destination=None):
         if report.report_type != "monthly":
             raise ValueError("Only monthly reports are archived as PDF")
         target_dir = (
             self.archive_root / "monthly" /
             report.period.end.strftime("%Y") / report.period.end.strftime("%m")
         )
+        if report.revision:
+            if not destination:
+                raise ValueError("Revision requires a destination")
+            target_dir /= hashlib.sha256(destination.encode()).hexdigest()
         target_dir.mkdir(parents=True, exist_ok=True)
         suffix = self._suffix(report)
         if suffix == "-history":
@@ -773,7 +787,7 @@ class ArtifactBuilder:
             temporary.unlink(missing_ok=True)
         return target
 
-    def build_manual_monthly_pdf(self, report, request_identity):
+    def build_transient_pdf(self, report, request_identity):
         """Build a transient period PDF without touching the scheduled archive."""
         if report.report_type not in {"weekly", "monthly"}:
             raise ValueError("Expected weekly or monthly report")
@@ -930,6 +944,8 @@ class TelegramSender:
             )
         except self._request_errors as exc:
             raise AmbiguousDeliveryError("Telegram delivery outcome is uncertain") from exc
+        if response.status_code >= 500 or response.status_code == 408:
+            raise AmbiguousDeliveryError("Telegram delivery outcome is uncertain")
         if response.status_code != 200:
             raise DefinitiveDeliveryError(f"Telegram rejected {method} with HTTP {response.status_code}")
         try:
@@ -1047,7 +1063,8 @@ class DeliveryLedger:
         """Only completed pre-upgrade sets can seed a comparison. Never guess a missing delivery."""
         with self._connection() as db:
             return db.execute("""
-                SELECT report_type,period_key,max(updated_at) AS sent
+                SELECT report_type,period_key,count(*) AS parts,
+                       min(CASE WHEN artifact_type='telegram_text' THEN updated_at END) AS sent
                 FROM report_deliveries WHERE destination=? AND report_type IN ('weekly','monthly')
                 GROUP BY report_type,period_key
                 HAVING min(state='delivered') AND max(artifact_type='telegram_text')
@@ -1269,7 +1286,7 @@ class ReportRunner:
         period = current_month_period(now)
         projects, transactions = self._reader.read()
         report = aggregate_report("monthly", period, projects, transactions)
-        pdf_path = self._artifacts.build_manual_monthly_pdf(report, identity)
+        pdf_path = self._artifacts.build_transient_pdf(report, identity)
         sent = self._deliver(
             report,
             "pdf_attachment",
@@ -1287,7 +1304,7 @@ class ReportRunner:
         if not request_identity or not str(request_identity).strip():
             raise ValueError("Missing history request identity")
         report = aggregate_report(period.report_type, period, *self._reader.read())
-        report = replace(report, edition="ย้อนหลัง")
+        report = replace(report, history=True)
         limit = self._ledger.bind_history_request(
             self._destination, str(request_identity), code, report, self._telegram_limit)
         if limit is None:
@@ -1318,24 +1335,23 @@ class ReportRunner:
             self._destination, html, f"HTML report {period.key}{label}"))
         if report.report_type == "monthly" or report.edition:
             if namespace == "manual_history" or report.report_type == "weekly":
-                pdf = self._artifacts.build_manual_monthly_pdf(report, key)
+                pdf = self._artifacts.build_transient_pdf(report, key)
             else:
-                pdf = self._artifacts.build_monthly_pdf(report)
+                pdf = self._artifacts.build_monthly_pdf(report, destination=self._destination)
             send("pdf_attachment", 0, lambda: self._sender.send_document(
                 self._destination, pdf, f"PDF report {period.key}{label}"))
         return RunResult(namespace, period.key, delivered, skipped)
 
     def _send_edition(self, period, entry):
         revision = entry["revision"]
-        label = f"ฉบับปรับปรุง {revision}" if revision else ""
-        report = _restore(period, entry["payload"], label)
+        report = _restore(period, entry["payload"], revision)
         namespace = period.report_type + ("_revision" if revision else "")
         key = f"{period.key}/r{revision}" if revision else period.key
         result = self._send_set(report, entry["chunk_limit"], namespace, key)
         self._ledger.finish_edition(self._destination, entry)
         return result
 
-    def _legacy_baselines(self, now, known, projects, by_period):
+    def _legacy_baselines(self, now, known, projects, by_period, failures):
         # Pre-upgrade ledgers have delivery times but no totals. Only confirmations
         # provably later than delivery can be distinguished on the first scan.
         for row in self._ledger.legacy_periods(self._destination):
@@ -1343,23 +1359,26 @@ class ReportRunner:
             code = "m:" + key if row["report_type"] == "monthly" else "w:" + key.split("_")[-1]
             if code in known or not _closed(code, _bangkok_date(now)):
                 continue
-            period = history_period(code, now)
-            if period.key != key:
-                raise ReportingError("Invalid legacy period")
-            original = []
-            for item in by_period.get(code, ()):
-                stamp = str(item.get("confirmed_at") or "").strip()
-                if stamp:
-                    at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-                    if at.tzinfo is None:
-                        raise MalformedSheetRowError("Missing time zone")
-                    if at.timestamp() > row["sent"]:
-                        continue
-                original.append(item)
-            base = aggregate_report(period.report_type, period, projects, original)
-            entry = self._ledger.save_edition(self._destination, base, self._telegram_limit, baseline=True)
-            if entry is not None:
-                known[code] = entry
+            try:
+                period = history_period(code, now)
+                if period.key != key:
+                    raise ReportingError("Invalid legacy period")
+                original = []
+                for item in by_period.get(code, ()):
+                    stamp = str(item.get("confirmed_at") or "").strip()
+                    if stamp:
+                        at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                        if at.tzinfo is None:
+                            raise MalformedSheetRowError("Missing time zone")
+                        if at.timestamp() > row["sent"]:
+                            continue
+                    original.append(item)
+                base = aggregate_report(period.report_type, period, projects, original)
+                entry = self._ledger.save_edition(self._destination, base, self._telegram_limit, baseline=True)
+                if entry is not None:
+                    known[code] = entry
+            except (ValueError, OverflowError, ReportingError) as exc:
+                failures.append(MalformedSheetRowError(f"Review legacy report {code}: {type(exc).__name__}"))
 
     def _reconcile(self, now):
         today = _bangkok_date(now)
@@ -1384,9 +1403,9 @@ class ReportRunner:
             sunday = day + timedelta(days=6 - day.weekday())
             for code in (f"m:{day:%Y-%m}", f"w:{sunday}"):
                 by_period.setdefault(code, []).append(row)
-        self._legacy_baselines(now, heads, projects, by_period)
-        delivered = skipped = 0
         failures = []
+        self._legacy_baselines(now, heads, projects, by_period, failures)
+        delivered = skipped = 0
         for code, entry in heads.items():
             if not _closed(code, today):
                 continue
@@ -1416,6 +1435,14 @@ class ReportRunner:
         if report_type == "reconcile":
             return self._reconcile(now)
         period = ensure_schedule_due(report_type, now)
+        if report_type != "daily":
+            for row in self._ledger.legacy_periods(self._destination):
+                if row["report_type"] == report_type and row["period_key"] == period.key:
+                    # A crash after the last delivery may leave a new edition unfinished.
+                    # Let it finish against the frozen snapshot. Legacy sets have none.
+                    if _period_code(period) not in self._ledger.latest_editions(self._destination):
+                        return RunResult(report_type, period.key, 0, row["parts"])
+                    break
         projects, transactions = self._reader.read()
         if report_type != "daily":
             report = aggregate_report(report_type, period, projects, transactions)

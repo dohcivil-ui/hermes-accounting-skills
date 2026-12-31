@@ -98,14 +98,16 @@ Each run checks all previously delivered, closed weeks and months and resumes
 unfinished v0.3.7 editions. A missed scan is covered on the next run. A period
 with no original report is available on demand and is not broadcast. Changes
 after the scan wait for the next one. Revisions contain Telegram text, HTML
-and Thai PDF. The monthly archive adds -r1, -r2 and so on. A new edition is
+and Thai PDF. The monthly archive adds -r1, -r2 and so on under a
+per-destination hash directory. A new edition is
 the full replacement total for that period. Never add it to the original.
 
 For older complete deliveries without snapshots the first pass derives a
 baseline from current rows, excluding confirmations timestamped after the
-last original delivery. Earlier edits, undated rows and writes that were
+first delivered text chunk. Earlier edits, undated rows and writes that were
 invisible during the original read cannot be reconstructed reliably. Compare
-such periods manually against the original. Incomplete older deliveries need
+such periods manually against the original. Invalid legacy timestamps flag the affected period
+without stopping independent periods. Incomplete older deliveries need
 operator review. Do not clear the ledger to force resends.
 
 After rollout use /start or เมนู to refresh the keyboard. Choose รายงานย้อนหลัง,

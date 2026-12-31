@@ -351,22 +351,25 @@ class PeriodAndAggregationTests(unittest.TestCase):
                 self.assertTrue(pdf_path.is_relative_to(Path(directory) / "archive"))
                 os.utime(pdf_path, (1, 1))
                 self.assertEqual(builder.build_monthly_pdf(report).stat().st_mtime, 1)
-                manual_pdf = builder.build_manual_monthly_pdf(
+                manual_pdf = builder.build_transient_pdf(
                     report, "telegram-message:77"
                 )
                 self.assertTrue(manual_pdf.read_bytes().startswith(b"%PDF-"))
                 self.assertFalse(manual_pdf.is_relative_to(Path(directory) / "archive"))
                 self.assertEqual(pdf_path.stat().st_mtime, 1)
                 from dataclasses import replace
-                changed = replace(report, edition="ฉบับปรับปรุง 1")
-                revision = builder.build_monthly_pdf(changed)
+                changed = replace(report, revision=1)
+                revision = builder.build_monthly_pdf(changed, destination="chat:a")
+                other = builder.build_monthly_pdf(replace(changed, projects=()), destination="chat:b")
+                self.assertNotEqual(revision, other)
+                self.assertNotEqual(revision.read_bytes(), other.read_bytes())
                 self.assertTrue(revision.name.endswith("-r1.pdf"))
                 self.assertNotEqual(revision.read_bytes(), pdf_bytes)
                 self.assertEqual(pdf_path.read_bytes(), pdf_bytes)
                 self.assertIn("ฉบับปรับปรุง 1", builder.build_html(changed).read_text(encoding="utf-8"))
                 week = self.reporting.history_period("w:2028-02-13", datetime.fromisoformat("2028-02-29T10:00Z"))
                 weekly = replace(changed, report_type="weekly", period=week)
-                self.assertTrue(builder.build_manual_monthly_pdf(weekly, "request").read_bytes().startswith(b"%PDF-"))
+                self.assertTrue(builder.build_transient_pdf(weekly, "request").read_bytes().startswith(b"%PDF-"))
             finally:
                 builder.close()
 

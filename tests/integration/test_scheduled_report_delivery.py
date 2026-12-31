@@ -93,12 +93,12 @@ class FakeArtifacts:
         path.write_bytes(reporting.render_html(report))
         return path
 
-    def build_monthly_pdf(self, report):
+    def build_monthly_pdf(self, report, *, destination):
         path = self.root / f"{report.period.key}.pdf"
         path.write_bytes(b"%PDF-1.4 synthetic")
         return path
 
-    def build_manual_monthly_pdf(self, report, request_identity):
+    def build_transient_pdf(self, report, request_identity):
         path = self.root / f"manual-{report.period.key}.pdf"
         path.write_bytes(b"%PDF-1.4 synthetic manual")
         return path
@@ -207,6 +207,15 @@ class ReportingSheetsReaderTests(unittest.TestCase):
 
 
 class TelegramSenderTests(unittest.TestCase):
+    def test_gateway_timeout_does_not_allow_blind_retry(self):
+        class Session:
+            def post(self, *args, **kwargs):
+                return FakeResponse(504, {})
+
+        sender = reporting.TelegramSender("example", "123", session=Session())
+        with self.assertRaises(reporting.AmbiguousDeliveryError):
+            sender.send_text(sender.destination, "test")
+
     def test_sends_text_and_document_to_configured_destination(self):
         class Session:
             def __init__(self):
@@ -377,17 +386,72 @@ class ReportRunnerDeliveryTests(unittest.TestCase):
                 self.runner().run("reconcile", now)
             self.assertEqual(len(self.sender.sent), 5 + 1 + 3)
 
+    @staticmethod
+    def record_legacy(ledger, kind, key, artifacts, dest="telegram:synthetic-chat"):
+        for artifact in artifacts:
+            slot = ledger.ensure(kind, key, dest, artifact, 0)
+            claim = ledger.claim(slot)
+            ledger.mark_external_attempt(claim)
+            ledger.mark_delivered(claim, "ok")
+
+    def test_legacy_confirmation_during_pdf_and_same_day_rerun(self):
+        before = datetime.fromisoformat("2026-09-30T21:20+07:00")
+        ledger = reporting.DeliveryLedger(self.ledger_path, clock=before.timestamp)
+        self.record_legacy(ledger, "monthly", "2026-09", ("telegram_text",))
+        with self.assertRaises(reporting.ReportingError):
+            self.runner().run("monthly", before)
+        later = before.replace(minute=22)
+        ledger = reporting.DeliveryLedger(self.ledger_path, clock=later.timestamp)
+        self.record_legacy(ledger, "monthly", "2026-09", ("html_attachment", "pdf_attachment"))
+        self.reader._session.transactions[1][17] = "2026-09-30T21:21+07:00"
+        self.assertEqual(self.runner().run("monthly", later).skipped, 3)
+        self.assertFalse(self.sender.sent)
+        check = datetime.fromisoformat("2026-10-01T00:10+07:00")
+        self.assertEqual(self.runner().run("reconcile", check).delivered, 3)
+        self.assertIn("500.00", self.sender.sent[0][2])
+        self.assertEqual(self.runner().run("reconcile", check).delivered, 0)
+
+    def test_invalid_legacy_week_still_checks_month(self):
+        ledger = reporting.DeliveryLedger(self.ledger_path)
+        self.record_legacy(ledger, "weekly", "2026-08-31_2026-09-06",
+                           ("telegram_text", "html_attachment"))
+        self.runner().run("monthly", datetime.fromisoformat("2026-09-30T21:20+07:00"))
+        check = datetime.fromisoformat("2026-10-01T00:10+07:00")
+        row = self.reader._session.transactions[1]
+        row[9] = "900.00"
+        for stamp in ("invalid", "2026-09-03T12:00"):
+            row[17] = stamp
+            with self.assertRaisesRegex(reporting.MalformedSheetRowError, "w:2026-09-06"):
+                self.runner().run("reconcile", check)
+            self.assertEqual(len(self.sender.sent), 6)
+            self.assertIn("900.00", self.sender.sent[3][2])
+
+    def test_renamed_project_and_unlisted_payee_do_not_resend(self):
+        session = self.reader._session
+        rows = session.transactions
+        for i in range(3):
+            row = rows[1].copy()
+            row[0], row[4] = f"out-{i}", f"recipient-{i}"
+            row[7:10] = ["expense", "labor", str(300 - 100 * i)]
+            rows.append(row)
+        self.runner().run("monthly", datetime.fromisoformat("2026-09-30T21:20+07:00"))
+        session.projects[1][1] = "Renamed"
+        for row in rows[1:]:
+            row[6] = "Renamed"
+        rows[-1][4] = "another"
+        check = datetime.fromisoformat("2026-10-01T00:10+07:00")
+        self.assertEqual(self.runner().run("reconcile", check).delivered, 0)
+        rows[2][4] = "new top"
+        self.assertEqual(self.runner().run("reconcile", check).delivered, 3)
+
     def test_legacy_delivered_week_discovers_only_later_confirmations(self):
         row = self.reader._session.transactions[1]
         row[2], row[17] = "2026-09-03", "2026-09-06T21:11+07:00"
         before = datetime.fromisoformat("2026-09-06T21:10+07:00")
         ledger = reporting.DeliveryLedger(self.ledger_path, clock=before.timestamp)
         for dest in ("telegram:synthetic-chat", "telegram:other"):
-            for artifact in ("telegram_text", "html_attachment"):
-                key = ledger.ensure("weekly", "2026-08-31_2026-09-06", dest, artifact, 0)
-                claim = ledger.claim(key)
-                ledger.mark_external_attempt(claim)
-                ledger.mark_delivered(claim, "test")
+            self.record_legacy(ledger, "weekly", "2026-08-31_2026-09-06",
+                               ("telegram_text", "html_attachment"), dest)
         now = datetime.fromisoformat("2026-09-07T00:10+07:00")
         self.assertEqual(self.runner().run("reconcile", now).delivered, 3)
         self.assertFalse(ledger.latest_editions("telegram:other"))
@@ -427,11 +491,7 @@ class ReportRunnerDeliveryTests(unittest.TestCase):
             clock=datetime.fromisoformat("2026-09-30T21:20+07:00").timestamp)
         for kind, key, artifacts in [("monthly","2026-09",("telegram_text","html_attachment","pdf_attachment")),
                                      ("weekly","2026-08-31_2026-09-06",("telegram_text",))]:
-            for artifact in artifacts:
-                slot = ledger.ensure(kind, key, "telegram:synthetic-chat", artifact, 0)
-                claim = ledger.claim(slot)
-                ledger.mark_external_attempt(claim)
-                ledger.mark_delivered(claim, "ok")
+            self.record_legacy(ledger, kind, key, artifacts)
         now = datetime.fromisoformat("2026-10-01T00:10+07:00")
         self.assertEqual(self.runner().run("reconcile", now).delivered, 0)
         self.assertEqual(list(ledger.latest_editions("telegram:synthetic-chat")), ["m:2026-09"])

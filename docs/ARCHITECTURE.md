@@ -168,8 +168,8 @@ in the external delivery ledger. The ledger contains sensitive project and
 payee totals and requires the same protection as the book. Each edition
 belongs to one destination and period. A daily reconciliation reads the
 verified book once and compares closed weeks and months. It ignores empty
-project additions, row order and money formatting. A changed total, count,
-project allocation, expense category or payee breakdown creates a numbered
+project additions, project renames, row order and money formatting. A changed total, count,
+project allocation, expense category or top-two payee breakdown creates a numbered
 edition. A write transaction checks the previous edition before reserving
 another number. Telegram delivery happens outside SQLite transactions.
 

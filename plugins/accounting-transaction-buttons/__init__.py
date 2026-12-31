@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 import gc
 import hashlib
@@ -270,28 +271,30 @@ def _reporting_scripts_path():
     )
 
 
+@contextmanager
 def _manual_report_runner(chat_id, thread_id):
     scripts = _reporting_scripts_path()
     _load_runtime_module("scheduled_reporting", scripts / "scheduled_reporting.py")
     runner_module = _load_runtime_module(
         "lekza_manual_report_runner", scripts / "run_report.py"
     )
-    return runner_module.build_runner(
+    runner, artifacts = runner_module.build_runner(
         os.environ,
         destination_chat_id=str(chat_id),
         destination_thread_id=thread_id,
     )
+    try:
+        yield runner
+    finally:
+        artifacts.close()
 
 
 def _run_manual_pdf_report(chat_id, thread_id, message_id):
-    runner, artifacts = _manual_report_runner(chat_id, thread_id)
-    try:
+    with _manual_report_runner(chat_id, thread_id) as runner:
         return runner.run_current_month_pdf(
             datetime.now(timezone.utc),
             f"telegram-message:{message_id}",
         )
-    finally:
-        artifacts.close()
 
 
 def _menu_keyboard():
@@ -426,11 +429,8 @@ def _history_keyboard(page, now):
 
 
 def _run_history(chat, now, code, callback_id):
-    runner, artifacts = _manual_report_runner(chat, None)
-    try:
+    with _manual_report_runner(chat, None) as runner:
         return runner.run_history(now, code, "telegram-callback:" + callback_id)
-    finally:
-        artifacts.close()
 
 
 async def _history_callback(query, page):
