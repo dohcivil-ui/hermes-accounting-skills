@@ -42,6 +42,24 @@ class PeriodAndAggregationTests(unittest.TestCase):
     def setUpClass(cls):
         cls.reporting = load_module()
 
+    def test_history_leap_year_bangkok_and_cross_year_week(self):
+        now = datetime.fromisoformat("2028-02-29T17:00:00+00:00")
+        month = self.reporting.history_period("m:2028-02", now)
+        self.assertEqual(str(month.end), "2028-02-29")
+        week = self.reporting.history_period("w:2027-01-03", now)
+        self.assertEqual(week.key, "2026-12-28_2027-01-03")
+        with self.assertRaises(ValueError):
+            self.reporting.history_period("m:2028-02", datetime.fromisoformat("2028-02-29T16:59:59Z"))
+
+    def test_cron_reconcile_entrypoint(self):
+        runner = load_runner_module()
+        service, artifacts = mock.Mock(), mock.Mock()
+        service.run.return_value = self.reporting.RunResult("reconcile", "2028-03-01", 0, 0)
+        with mock.patch.object(runner, "build_runner", return_value=(service, artifacts)), mock.patch("builtins.print"):
+            self.assertEqual(runner.main(["reconcile"]), 0)
+            service.run.assert_called_once_with("reconcile", mock.ANY)
+            artifacts.close.assert_called_once()
+
     def test_periods_use_bangkok_calendar_boundaries(self):
         # 2026-09-05 18:30 UTC is Sunday 2026-09-06 01:30 in Bangkok.
         instant = datetime(2026, 9, 5, 18, 30, tzinfo=timezone.utc)
@@ -333,12 +351,25 @@ class PeriodAndAggregationTests(unittest.TestCase):
                 self.assertTrue(pdf_path.is_relative_to(Path(directory) / "archive"))
                 os.utime(pdf_path, (1, 1))
                 self.assertEqual(builder.build_monthly_pdf(report).stat().st_mtime, 1)
-                manual_pdf = builder.build_manual_monthly_pdf(
+                manual_pdf = builder.build_transient_pdf(
                     report, "telegram-message:77"
                 )
                 self.assertTrue(manual_pdf.read_bytes().startswith(b"%PDF-"))
                 self.assertFalse(manual_pdf.is_relative_to(Path(directory) / "archive"))
                 self.assertEqual(pdf_path.stat().st_mtime, 1)
+                from dataclasses import replace
+                changed = replace(report, revision=1)
+                revision = builder.build_monthly_pdf(changed, destination="chat:a")
+                other = builder.build_monthly_pdf(replace(changed, projects=()), destination="chat:b")
+                self.assertNotEqual(revision, other)
+                self.assertNotEqual(revision.read_bytes(), other.read_bytes())
+                self.assertTrue(revision.name.endswith("-r1.pdf"))
+                self.assertNotEqual(revision.read_bytes(), pdf_bytes)
+                self.assertEqual(pdf_path.read_bytes(), pdf_bytes)
+                self.assertIn("ฉบับปรับปรุง 1", builder.build_html(changed).read_text(encoding="utf-8"))
+                week = self.reporting.history_period("w:2028-02-13", datetime.fromisoformat("2028-02-29T10:00Z"))
+                weekly = replace(changed, report_type="weekly", period=week)
+                self.assertTrue(builder.build_transient_pdf(weekly, "request").read_bytes().startswith(b"%PDF-"))
             finally:
                 builder.close()
 

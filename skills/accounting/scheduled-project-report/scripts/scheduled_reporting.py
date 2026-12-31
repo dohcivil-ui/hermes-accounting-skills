@@ -7,11 +7,12 @@ network or runtime side effects.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from html import escape
+import calendar
 import hashlib
 import json
 import os
@@ -167,6 +168,14 @@ class Report:
     report_type: str
     period: ReportingPeriod
     projects: tuple[ProjectReport, ...]
+    revision: int = 0
+    history: bool = False
+
+    @property
+    def edition(self):
+        if self.history:
+            return "ย้อนหลัง"
+        return f"ฉบับปรับปรุง {self.revision}" if self.revision else ""
 
     @property
     def income(self):
@@ -225,6 +234,77 @@ def reporting_period(report_type, now):
         start = today.replace(day=1)
         key = today.strftime("%Y-%m")
     return ReportingPeriod(report_type, start, today, key)
+
+
+def history_period(code, now):
+    """Bind a history selection to a completed Bangkok month or Sunday."""
+    if re.fullmatch(r"m:[0-9]{4}-[0-9]{2}", code):
+        start = date.fromisoformat(code[2:] + "-01")
+        end = start.replace(day=calendar.monthrange(start.year, start.month)[1])
+        period = ReportingPeriod("monthly", start, end, code[2:])
+    elif re.fullmatch(r"w:[0-9]{4}-[0-9]{2}-[0-9]{2}", code):
+        end = date.fromisoformat(code[2:])
+        if end.weekday() != 6:
+            raise ValueError("Expected a Sunday")
+        start = end - timedelta(days=6)
+        period = ReportingPeriod("weekly", start, end, f"{start}_{end}")
+    else:
+        raise ValueError("Invalid period")
+    if end >= _bangkok_date(now):
+        raise ValueError("Expected a closed period")
+    return period
+
+
+def _period_code(period):
+    return "m:" + period.key if period.report_type == "monthly" else "w:" + period.end.isoformat()
+
+
+def _closed(code, today):
+    if code.startswith("m:"):
+        return code[2:] < today.strftime("%Y-%m")
+    return code[2:] < today.isoformat()
+
+
+def _canonical_money(value):
+    rounded = format(value, ".2f")
+    if Decimal(rounded) != value:
+        raise MalformedSheetRowError("Report amount exceeds satang precision")
+    return rounded
+
+
+def _snapshot(report):
+    """Keep aggregates only. Empty new projects must not revise every old report."""
+    projects = []
+    active = []
+    for project in report.projects:
+        projects.append(dict(
+            project_id=project.project_id, project_name=project.project_name,
+            income=_canonical_money(project.income),
+            expense=_canonical_money(project.expense), count=project.count,
+            category_expenses={k: _canonical_money(v) for k, v in project.category_expenses.items()},
+            payee_expenses={k: _canonical_money(v) for k, v in project.payee_expenses.items()},
+        ))
+        if project.count:
+            # Compare published figures, independent of project display names.
+            figures = projects[-1].copy()
+            del figures["project_name"]
+            figures["payee_expenses"] = [(name, _canonical_money(amount))
+                                         for name, amount in project.top_payees[:2]]
+            active.append(figures)
+    active.sort(key=lambda item: item["project_id"])
+    digest = hashlib.sha256(json.dumps(active, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    return digest, json.dumps(projects, ensure_ascii=False)
+
+
+def _restore(period, payload, revision):
+    projects = []
+    for row in json.loads(payload):
+        for name in ("income", "expense"):
+            row[name] = Decimal(row[name])
+        for name in ("category_expenses", "payee_expenses"):
+            row[name] = {k: Decimal(v) for k, v in row[name].items()}
+        projects.append(ProjectReport(**row))
+    return Report(period.report_type, period, tuple(projects), revision)
 
 
 def current_month_period(now):
@@ -373,27 +453,29 @@ def _monthly_categories(project):
 
 
 def _title(report):
+    prefix = f"{report.edition} · " if report.edition else ""
     if report.report_type == "daily":
-        return f"📊 รายงานประจำวัน {report.period.end.strftime('%d/%m/%Y')}"
+        return f"{prefix}📊 รายงานประจำวัน {report.period.end.strftime('%d/%m/%Y')}"
     if report.report_type == "weekly":
         return (
-            "📊 รายงานสัปดาห์ "
+            f"{prefix}📊 รายงานสัปดาห์ "
             f"{report.period.start.strftime('%d/%m')} — "
             f"{report.period.end.strftime('%d/%m/%Y')}"
         )
-    return f"📊 รายงานประจำเดือน {report.period.end.strftime('%m/%Y')}"
+    return f"{prefix}📊 รายงานประจำเดือน {report.period.end.strftime('%m/%Y')}"
 
 
 def _plain_title(report):
+    suffix = f" ({report.edition})" if report.edition else ""
     if report.report_type == "daily":
         return f"รายงานประจำวัน {report.period.end.strftime('%d/%m/%Y')}"
     if report.report_type == "weekly":
         return (
             "รายงานสัปดาห์ "
             f"{report.period.start.strftime('%d/%m')} - "
-            f"{report.period.end.strftime('%d/%m/%Y')}"
+            f"{report.period.end.strftime('%d/%m/%Y')}{suffix}"
         )
-    return f"รายงานประจำเดือน {report.period.end.strftime('%m/%Y')}"
+    return f"รายงานประจำเดือน {report.period.end.strftime('%m/%Y')}{suffix}"
 
 
 def render_telegram(report):
@@ -664,20 +746,33 @@ class ArtifactBuilder:
         self.archive_root.mkdir(parents=True, exist_ok=True)
         self._transient = tempfile.TemporaryDirectory(prefix="lekza-report-")
 
+    @staticmethod
+    def _suffix(report):
+        if report.history:
+            return "-history"
+        return f"-r{report.revision}" if report.revision else ""
+
     def build_html(self, report):
-        path = Path(self._transient.name) / f"project-report-{report.period.key}.html"
+        path = Path(self._transient.name) / f"project-report-{report.period.key}{self._suffix(report)}.html"
         path.write_bytes(render_html(report))
         return path
 
-    def build_monthly_pdf(self, report):
+    def build_monthly_pdf(self, report, *, destination=None):
         if report.report_type != "monthly":
             raise ValueError("Only monthly reports are archived as PDF")
         target_dir = (
             self.archive_root / "monthly" /
             report.period.end.strftime("%Y") / report.period.end.strftime("%m")
         )
+        if report.revision:
+            if not destination:
+                raise ValueError("Revision requires a destination")
+            target_dir /= hashlib.sha256(destination.encode()).hexdigest()
         target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / f"project-report-{report.period.key}.pdf"
+        suffix = self._suffix(report)
+        if suffix == "-history":
+            raise ValueError("Do not archive manual reports")
+        target = target_dir / f"project-report-{report.period.key}{suffix}.pdf"
         if target.is_file():
             return target
         descriptor, temporary_name = tempfile.mkstemp(
@@ -692,17 +787,16 @@ class ArtifactBuilder:
             temporary.unlink(missing_ok=True)
         return target
 
-    def build_manual_monthly_pdf(self, report, request_identity):
-        """Build a transient monthly PDF without touching the scheduled archive."""
-        if report.report_type != "monthly":
-            raise ValueError("Only monthly reports can be rendered as PDF")
+    def build_transient_pdf(self, report, request_identity):
+        """Build a transient period PDF without touching the scheduled archive."""
+        if report.report_type not in {"weekly", "monthly"}:
+            raise ValueError("Expected weekly or monthly report")
         identity = str(request_identity or "").strip()
         if not identity:
             raise ValueError("Manual report request identity is required")
         digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
-        target = Path(self._transient.name) / (
-            f"manual-project-report-{report.period.key}-{digest}.pdf"
-        )
+        suffix = self._suffix(report)
+        target = Path(self._transient.name) / f"project-report-{report.period.key}{suffix}-{digest}.pdf"
         if target.is_file():
             return target
         with tempfile.NamedTemporaryFile(
@@ -850,6 +944,8 @@ class TelegramSender:
             )
         except self._request_errors as exc:
             raise AmbiguousDeliveryError("Telegram delivery outcome is uncertain") from exc
+        if response.status_code >= 500 or response.status_code == 408:
+            raise AmbiguousDeliveryError("Telegram delivery outcome is uncertain")
         if response.status_code != 200:
             raise DefinitiveDeliveryError(f"Telegram rejected {method} with HTTP {response.status_code}")
         try:
@@ -948,6 +1044,89 @@ class DeliveryLedger:
                     updated_at REAL NOT NULL
                 )"""
             )
+
+            connection.execute("""CREATE TABLE IF NOT EXISTS report_editions (
+                destination TEXT NOT NULL, code TEXT NOT NULL, revision INTEGER NOT NULL,
+                digest TEXT NOT NULL, payload TEXT NOT NULL, chunk_limit INTEGER NOT NULL,
+                complete INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(destination, code, revision))""")
+
+    def latest_editions(self, destination):
+        with self._connection() as db:
+            return {row["code"]: row for row in db.execute("""
+                SELECT e.* FROM report_editions e
+                JOIN (SELECT code, max(revision) AS revision FROM report_editions
+                      WHERE destination=? GROUP BY code) latest USING(code,revision)
+                WHERE destination=? ORDER BY code""", (destination, destination))}
+
+    def legacy_periods(self, destination):
+        """Only completed pre-upgrade sets can seed a comparison. Never guess a missing delivery."""
+        with self._connection() as db:
+            return db.execute("""
+                SELECT report_type,period_key,count(*) AS parts,
+                       min(CASE WHEN artifact_type='telegram_text' THEN updated_at END) AS sent
+                FROM report_deliveries WHERE destination=? AND report_type IN ('weekly','monthly')
+                GROUP BY report_type,period_key
+                HAVING min(state='delivered') AND max(artifact_type='telegram_text')
+                   AND max(artifact_type='html_attachment')
+                   AND (report_type='weekly' OR max(artifact_type='pdf_attachment'))""",
+                (destination,)).fetchall()
+
+    def save_edition(self, destination, report, limit, previous=None, *, baseline=False):
+        """Compare against the head observed before the Sheets read, never a later snapshot."""
+        code = _period_code(report.period)
+        digest, payload = _snapshot(report)
+        revision = 0 if previous is None else previous["revision"] + 1
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            head = db.execute("""SELECT * FROM report_editions WHERE destination=? AND code=?
+                                 ORDER BY revision DESC LIMIT 1""", (destination, code)).fetchone()
+            if head is not None:
+                if previous is None:
+                    if baseline:
+                        return None
+                    return db.execute("""SELECT * FROM report_editions
+                        WHERE destination=? AND code=? AND revision=0""", (destination, code)).fetchone()
+                if (head["revision"] != previous["revision"] or not head["complete"]
+                        or head["digest"] == digest):
+                    return None
+            elif previous is not None:
+                raise ReportingError("Missing prior report edition")
+            elif not baseline and db.execute("""SELECT 1 FROM report_deliveries
+                    WHERE destination=? AND report_type=? AND period_key=?""",
+                    (destination, report.report_type, report.period.key)).fetchone():
+                raise ReportingError("Existing legacy report requires reconciliation")
+            db.execute("""INSERT INTO report_editions
+                (destination,code,revision,digest,payload,chunk_limit,complete) VALUES(?,?,?,?,?,?,?)""",
+                (destination, code, revision, digest, payload, limit, int(baseline)))
+            return db.execute("""SELECT * FROM report_editions WHERE destination=? AND code=?
+                                 AND revision=?""", (destination, code, revision)).fetchone()
+
+    def finish_edition(self, destination, edition):
+        with self._connection() as db:
+            db.execute("""UPDATE report_editions SET complete=1
+                          WHERE destination=? AND code=? AND revision=?""",
+                       (destination, edition["code"], edition["revision"]))
+
+    def delivered(self, key):
+        with self._connection() as db:
+            return db.execute("SELECT state FROM report_deliveries WHERE delivery_key=?",
+                              (key,)).fetchone()[0] == "delivered"
+
+    def bind_history_request(self, destination, identity, code, report, limit):
+        # Replayed callbacks may see different rows after a partial send.
+        # Do not splice a changed total or newly added chunks into that request.
+        payload = _snapshot(report)[1]
+        digest = hashlib.sha256(payload.encode()).hexdigest()
+        with self._connection() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS history_requests (
+                destination TEXT, identity TEXT, code TEXT, digest TEXT, chunk_limit INTEGER,
+                PRIMARY KEY(destination, identity))""")
+            db.execute("INSERT OR IGNORE INTO history_requests VALUES(?,?,?,?,?)",
+                       (destination, identity, code, digest, limit))
+            bound = db.execute("""SELECT code,digest,chunk_limit FROM history_requests
+                                  WHERE destination=? AND identity=?""", (destination, identity)).fetchone()
+            return bound[2] if (bound[0], bound[1]) == (code, digest) else None
 
     def previous_daily(self, period_key, destination):
         """Only complete chunk sets advance the watermark for this chat."""
@@ -1107,7 +1286,7 @@ class ReportRunner:
         period = current_month_period(now)
         projects, transactions = self._reader.read()
         report = aggregate_report("monthly", period, projects, transactions)
-        pdf_path = self._artifacts.build_manual_monthly_pdf(report, identity)
+        pdf_path = self._artifacts.build_transient_pdf(report, identity)
         sent = self._deliver(
             report,
             "pdf_attachment",
@@ -1120,45 +1299,164 @@ class ReportRunner:
         )
         return RunResult("manual_monthly_pdf", period.key, int(sent), int(not sent))
 
+    def run_history(self, now, code, request_identity):
+        period = history_period(code, now)
+        if not request_identity or not str(request_identity).strip():
+            raise ValueError("Missing history request identity")
+        report = aggregate_report(period.report_type, period, *self._reader.read())
+        report = replace(report, history=True)
+        limit = self._ledger.bind_history_request(
+            self._destination, str(request_identity), code, report, self._telegram_limit)
+        if limit is None:
+            raise ReportingError("Changed report requires a new history request")
+        return self._send_set(report, limit, "manual_history", str(request_identity))
+
+    def _send_set(self, report, limit, namespace, key):
+        """Use one ledger slot per artifact. Never skip over a possibly delivered item."""
+        delivered = skipped = 0
+        period = report.period
+
+        def send(kind, index, callback):
+            nonlocal delivered, skipped
+            if self._deliver(report, kind, index, callback,
+                             identity_report_type=namespace, identity_period_key=key):
+                delivered += 1
+            else:
+                identity = self._ledger.delivery_key(namespace, key, self._destination, kind, index)
+                if not self._ledger.delivered(identity):
+                    raise AmbiguousDeliveryError("Report delivery pending reconciliation")
+                skipped += 1
+
+        for index, text in enumerate(chunk_telegram_text(render_telegram(report), limit=limit)):
+            send("telegram_text", index, lambda text=text: self._sender.send_text(self._destination, text))
+        label = f" · {report.edition}" if report.edition else ""
+        html = self._artifacts.build_html(report)
+        send("html_attachment", 0, lambda: self._sender.send_document(
+            self._destination, html, f"HTML report {period.key}{label}"))
+        if report.report_type == "monthly" or report.edition:
+            if namespace == "manual_history" or report.report_type == "weekly":
+                pdf = self._artifacts.build_transient_pdf(report, key)
+            else:
+                pdf = self._artifacts.build_monthly_pdf(report, destination=self._destination)
+            send("pdf_attachment", 0, lambda: self._sender.send_document(
+                self._destination, pdf, f"PDF report {period.key}{label}"))
+        return RunResult(namespace, period.key, delivered, skipped)
+
+    def _send_edition(self, period, entry):
+        revision = entry["revision"]
+        report = _restore(period, entry["payload"], revision)
+        namespace = period.report_type + ("_revision" if revision else "")
+        key = f"{period.key}/r{revision}" if revision else period.key
+        result = self._send_set(report, entry["chunk_limit"], namespace, key)
+        self._ledger.finish_edition(self._destination, entry)
+        return result
+
+    def _legacy_baselines(self, now, known, projects, by_period, failures):
+        # Pre-upgrade ledgers have delivery times but no totals. Only confirmations
+        # provably later than delivery can be distinguished on the first scan.
+        for row in self._ledger.legacy_periods(self._destination):
+            key = row["period_key"]
+            code = "m:" + key if row["report_type"] == "monthly" else "w:" + key.split("_")[-1]
+            if code in known or not _closed(code, _bangkok_date(now)):
+                continue
+            try:
+                period = history_period(code, now)
+                if period.key != key:
+                    raise ReportingError("Invalid legacy period")
+                original = []
+                for item in by_period.get(code, ()):
+                    stamp = str(item.get("confirmed_at") or "").strip()
+                    if stamp:
+                        at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                        if at.tzinfo is None:
+                            raise MalformedSheetRowError("Missing time zone")
+                        if at.timestamp() > row["sent"]:
+                            continue
+                    original.append(item)
+                base = aggregate_report(period.report_type, period, projects, original)
+                entry = self._ledger.save_edition(self._destination, base, self._telegram_limit, baseline=True)
+                if entry is not None:
+                    known[code] = entry
+            except (ValueError, OverflowError, ReportingError) as exc:
+                failures.append(MalformedSheetRowError(f"Review legacy report {code}: {type(exc).__name__}"))
+
+    def _reconcile(self, now):
+        today = _bangkok_date(now)
+        local = now.astimezone(BANGKOK)
+        if (local.hour, local.minute) < (0, 10):
+            raise ScheduleGateError("Report reconciliation starts at 00:10 Bangkok time")
+        heads = self._ledger.latest_editions(self._destination)
+        projects, rows = self._reader.read()
+        # Group confirmed rows once for all tracked periods.
+        by_period = {}
+        seen = set()
+        for row in rows:
+            if str(row.get("status")).strip() == "deleted":
+                continue
+            if str(row.get("status")).strip() != "confirmed":
+                raise MalformedSheetRowError("Unknown transaction status")
+            tid = str(row.get("transaction_id") or "").strip()
+            if tid and tid in seen:
+                raise MalformedSheetRowError("Duplicate transaction across periods")
+            seen.add(tid)
+            day = _transaction_date(row["date"])
+            sunday = day + timedelta(days=6 - day.weekday())
+            for code in (f"m:{day:%Y-%m}", f"w:{sunday}"):
+                by_period.setdefault(code, []).append(row)
+        failures = []
+        self._legacy_baselines(now, heads, projects, by_period, failures)
+        delivered = skipped = 0
+        for code, entry in heads.items():
+            if not _closed(code, today):
+                continue
+            period = history_period(code, now)
+            try:
+                if not entry["complete"]:
+                    pending = self._send_edition(period, entry)
+                    delivered += pending.delivered
+                    skipped += pending.skipped
+                latest = aggregate_report(period.report_type, period, projects, by_period.get(code, ()))
+                if _snapshot(latest)[0] == entry["digest"]:
+                    continue
+                revision = self._ledger.save_edition(
+                    self._destination, latest, self._telegram_limit, previous=entry)
+                if revision is not None:
+                    result = self._send_edition(period, revision)
+                    delivered += result.delivered
+                    skipped += result.skipped
+            except ReportingError as exc:
+                # An uncertain week must not prevent an independent month from being checked.
+                failures.append(exc)
+        if failures:
+            raise failures[0]
+        return RunResult("reconcile", today.isoformat(), delivered, skipped)
+
     def run(self, report_type, now):
+        if report_type == "reconcile":
+            return self._reconcile(now)
         period = ensure_schedule_due(report_type, now)
+        if report_type != "daily":
+            for row in self._ledger.legacy_periods(self._destination):
+                if row["report_type"] == report_type and row["period_key"] == period.key:
+                    # A crash after the last delivery may leave a new edition unfinished.
+                    # Let it finish against the frozen snapshot. Legacy sets have none.
+                    if _period_code(period) not in self._ledger.latest_editions(self._destination):
+                        return RunResult(report_type, period.key, 0, row["parts"])
+                    break
         projects, transactions = self._reader.read()
-        if report_type == "daily":
-            previous = self._ledger.previous_daily(period.key, self._destination)
-            prior_ids = self._ledger.daily_ids(previous, self._destination)
-            report, text, visible = daily_text(period, projects, transactions, previous, prior_ids)
-            chunks = self._ledger.freeze_daily(period.key, self._destination,
-                chunk_telegram_text(text, limit=self._telegram_limit), visible)
-        else:
+        if report_type != "daily":
             report = aggregate_report(report_type, period, projects, transactions)
-            chunks = chunk_telegram_text(render_telegram(report), limit=self._telegram_limit)
+            entry = self._ledger.save_edition(self._destination, report, self._telegram_limit)
+            return self._send_edition(period, entry)
+
+        previous = self._ledger.previous_daily(period.key, self._destination)
+        prior_ids = self._ledger.daily_ids(previous, self._destination)
+        report, text, visible = daily_text(period, projects, transactions, previous, prior_ids)
+        chunks = self._ledger.freeze_daily(period.key, self._destination,
+            chunk_telegram_text(text, limit=self._telegram_limit), visible)
         delivered = 0
-        skipped = 0
         for index, chunk in enumerate(chunks):
-            sent = self._deliver(
+            delivered += int(self._deliver(
                 report, "telegram_text", index,
-                lambda chunk=chunk: self._sender.send_text(self._destination, chunk),
-            )
-            delivered += int(sent)
-            skipped += int(not sent)
-        if report_type in {"weekly", "monthly"}:
-            html_path = self._artifacts.build_html(report)
-            sent = self._deliver(
-                report, "html_attachment", 0,
-                lambda: self._sender.send_document(
-                    self._destination, html_path, f"HTML report {period.key}"
-                ),
-            )
-            delivered += int(sent)
-            skipped += int(not sent)
-        if report_type == "monthly":
-            pdf_path = self._artifacts.build_monthly_pdf(report)
-            sent = self._deliver(
-                report, "pdf_attachment", 0,
-                lambda: self._sender.send_document(
-                    self._destination, pdf_path, f"PDF report {period.key}"
-                ),
-            )
-            delivered += int(sent)
-            skipped += int(not sent)
-        return RunResult(report_type, period.key, delivered, skipped)
+                lambda chunk=chunk: self._sender.send_text(self._destination, chunk)))
+        return RunResult(report_type, period.key, delivered, len(chunks) - delivered)

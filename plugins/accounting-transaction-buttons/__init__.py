@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
 import gc
 import hashlib
 import importlib.util
@@ -11,10 +12,12 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 import time
 import weakref
+from zoneinfo import ZoneInfo
 
 
 _PATCH_ATTR = "_lekza_transaction_buttons_v1"
@@ -41,10 +44,11 @@ _CHAT_MENU = (
     ("📷 ส่งสลิป", "📋 รายการล่าสุด"),
     ("🟢 รายรับเดือนนี้", "🔴 รายจ่ายเดือนนี้"),
     ("🏗 โครงการ", "📊 รายงาน PDF"),
+    ("🗓 รายงานย้อนหลัง",),
 )
 _CHAT_ACTIONS = dict(zip(
     (label for row in _CHAT_MENU for label in row),
-    ("slip", "recent", "income", "expense", "projects", "pdf"),
+    ("slip", "recent", "income", "expense", "projects", "pdf", "history"),
 ))
 _CHAT_ACTIONS["เมนู"] = "menu"
 
@@ -267,28 +271,30 @@ def _reporting_scripts_path():
     )
 
 
+@contextmanager
 def _manual_report_runner(chat_id, thread_id):
     scripts = _reporting_scripts_path()
     _load_runtime_module("scheduled_reporting", scripts / "scheduled_reporting.py")
     runner_module = _load_runtime_module(
         "lekza_manual_report_runner", scripts / "run_report.py"
     )
-    return runner_module.build_runner(
+    runner, artifacts = runner_module.build_runner(
         os.environ,
         destination_chat_id=str(chat_id),
         destination_thread_id=thread_id,
     )
+    try:
+        yield runner
+    finally:
+        artifacts.close()
 
 
 def _run_manual_pdf_report(chat_id, thread_id, message_id):
-    runner, artifacts = _manual_report_runner(chat_id, thread_id)
-    try:
+    with _manual_report_runner(chat_id, thread_id) as runner:
         return runner.run_current_month_pdf(
             datetime.now(timezone.utc),
             f"telegram-message:{message_id}",
         )
-    finally:
-        artifacts.close()
 
 
 def _menu_keyboard():
@@ -362,6 +368,105 @@ def _menu_owner(chat, user):
         raise PermissionError("Private staging chat only")
 
 
+_MONTHS = ("ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.",
+           "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค.")
+
+
+def _history_keyboard(page, now):
+    """Show weeks in the month of their Sunday, including cross-year weeks."""
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+    today = now.astimezone(ZoneInfo("Asia/Bangkok")).date()
+    first = today.replace(day=1)
+
+    def button(label, data):
+        return InlineKeyboardButton(label, callback_data="hist:" + data)
+
+    def month_label(day):
+        return f"{_MONTHS[day.month - 1]} {day.year + 543}"
+
+    def week_label(end):
+        return f"{end - timedelta(days=6):%d/%m} – {end:%d/%m}/{end.year + 543}"
+
+    rows = []
+    if page == "start" or re.fullmatch(r"y:[0-9]{4}", page):
+        year = today.year if page == "start" else int(page[2:])
+        if not 1 <= year <= today.year:
+            raise ValueError("Invalid history year")
+        if page == "start":
+            month = first - timedelta(days=1)
+            sunday = today - timedelta(days=today.weekday()+1)
+            rows.extend([[button("เดือนก่อน · " + month_label(month), f"m:{month:%Y-%m}")],
+                         [button("สัปดาห์ก่อน · " + week_label(sunday), f"w:{sunday}")]])
+        navigation = []
+        if year > 1:
+            navigation.append(button(f"‹ {year+542}", f"y:{year-1:04d}"))
+        if year < today.year:
+            navigation.append(button(f"{year+544} ›", f"y:{year+1:04d}"))
+        if navigation:
+            rows.append(navigation)
+        count = today.month if year == today.year else 12
+        months = [button(_MONTHS[i-1], f"pick:{year:04d}-{i:02d}") for i in range(1, count+1)]
+        rows.extend(months[i:i+3] for i in range(0, count, 3))
+        title = f"รายงานย้อนหลัง · พ.ศ. {year+543}\nเลือกเดือนเพื่อดูยอดรายเดือนหรือรายสัปดาห์"
+    elif re.fullmatch(r"pick:[0-9]{4}-[0-9]{2}", page):
+        start = date.fromisoformat(page[5:] + "-01")
+        if start > first:
+            raise ValueError("Future selection")
+        title = f"รายงานย้อนหลัง · {month_label(start)}\nสัปดาห์จัดตามวันอาทิตย์ที่ปิดงวด"
+        if start < first:
+            rows.append([button("ทั้งเดือน · " + month_label(start), "m:" + page[5:])])
+        sunday = start + timedelta(days=6-start.weekday())
+        while sunday.month == start.month and sunday < today:
+            rows.append([button(week_label(sunday), f"w:{sunday}")])
+            sunday += timedelta(days=7)
+        if not rows:
+            title += "\nยังไม่มีงวดที่ปิดแล้วในเดือนนี้"
+        rows.append([button("‹ เลือกเดือนอื่น", "y:" + page[5:9])])
+    else:
+        raise ValueError("Invalid page")
+    return title, InlineKeyboardMarkup(rows)
+
+
+def _run_history(chat, now, code, callback_id):
+    with _manual_report_runner(chat, None) as runner:
+        return runner.run_history(now, code, "telegram-callback:" + callback_id)
+
+
+async def _history_callback(query, page):
+    message = getattr(query, "message", None)
+    chat = str(getattr(message, "chat_id", ""))
+    user = str(getattr(getattr(query, "from_user", None), "id", ""))
+    try:
+        _menu_owner(chat, user)
+        _validate_report_actor(chat, user)
+    except Exception:
+        return await _answer_callback(query, "เฉพาะเจ้าของบัญชี")
+    now = datetime.now(timezone.utc)
+    if not page.startswith(("m:", "w:")):
+        try:
+            text, keyboard = _history_keyboard(page, now)
+        except ValueError:
+            return await _answer_callback(query, "งวดไม่ถูกต้อง")
+        await _answer_callback(query, "เลือกงวดรายงาน")
+        return await query.edit_message_text(text=text, reply_markup=keyboard, parse_mode=None)
+    callback_id = str(getattr(query, "id", "") or "")
+    try:
+        scripts = _reporting_scripts_path()
+        reporting = _load_runtime_module("scheduled_reporting", scripts / "scheduled_reporting.py")
+        reporting.history_period(page, now)
+        if not callback_id:
+            raise ValueError("Missing request ID")
+    except ValueError:
+        return await _answer_callback(query, "เลือกได้เฉพาะงวดที่ปิดแล้ว")
+    await _answer_callback(query, "กำลังจัดทำรายงานย้อนหลัง")
+    try:
+        await asyncio.to_thread(_run_history, chat, now, page, callback_id)
+    except Exception as exc:
+        _LOG.warning("History report unavailable (%s)", type(exc).__name__)
+        await message.reply_text("ส่งรายงานย้อนหลังไม่ครบ กรุณาตรวจไฟล์ในแชทก่อนลองอีกครั้ง")
+
+
 async def _chat_shortcut(message, action, chat, user):
     try:
         _menu_owner(chat, user)
@@ -369,6 +474,10 @@ async def _chat_shortcut(message, action, chat, user):
         _LOG.warning("Staging chat menu unavailable for this actor")
         return
     try:
+        if action == "history":
+            _validate_report_actor(chat, user)
+            text, keyboard = _history_keyboard("start", datetime.now(timezone.utc))
+            return await message.reply_text(text, reply_markup=keyboard, parse_mode=None)
         if action == "pdf":
             _validate_report_actor(chat, user)
             if not message.message_id:
@@ -550,6 +659,8 @@ def _patch_module_locked(mod_name, *, strict):
     async def handle_callback(self, update, context, _original=original_callback):
         query = getattr(update, "callback_query", None)
         data = str(getattr(query, "data", "") or "")
+        if data.startswith("hist:") and _company_menu():
+            return await _history_callback(query, data[5:])
         if data.startswith("job:") and _company_menu():
             chat = str(getattr(getattr(query, "message", None), "chat_id", ""))
             user = str(getattr(getattr(query, "from_user", None), "id", ""))

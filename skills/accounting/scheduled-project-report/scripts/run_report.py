@@ -136,8 +136,8 @@ def build_runner(
 
 def main(argv=None):
     arguments = list(sys.argv[1:] if argv is None else argv)
-    if len(arguments) != 1 or arguments[0] not in {"daily", "weekly", "monthly"}:
-        print("usage: run_report.py {daily|weekly|monthly}", file=sys.stderr)
+    if len(arguments) != 1 or arguments[0] not in {"daily", "weekly", "monthly", "reconcile"}:
+        print("usage: run_report.py {daily|weekly|monthly|reconcile}", file=sys.stderr)
         return 2
     report_type = arguments[0]
     runner, artifacts = build_runner()
