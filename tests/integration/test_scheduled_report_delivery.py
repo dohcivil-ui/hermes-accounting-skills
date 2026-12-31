@@ -290,6 +290,184 @@ class ReportRunnerDeliveryTests(unittest.TestCase):
             telegram_limit=telegram_limit,
         )
 
+    def test_late_sunday_month_end_issues_two_revisions_only_once(self):
+        rows = self.reader._session.transactions
+        slip = rows.pop()
+        close = datetime.fromisoformat("2027-01-31T21:20+07:00")
+        check = datetime.fromisoformat("2027-02-01T00:10+07:00")
+        for kind in ("daily", "weekly", "monthly"):
+            self.runner().run(kind, close)
+        slip[2], slip[17] = "2027-01-31", "2027-01-31T21:35+07:00"
+        rows.append(slip)
+        before = len(self.sender.sent)
+        with self.assertRaises(reporting.ScheduleGateError):
+            self.runner().run("reconcile", check.replace(minute=9))
+        self.assertEqual(self.runner().run("reconcile", check).delivered, 6)
+        changes = self.sender.sent[before:]
+        self.assertEqual([m[2] for m in changes if m[0]=="document"], [".html", ".pdf"] * 2)
+        for text in [m[2] for m in changes if m[0]=="text"]:
+            self.assertIn("ฉบับปรับปรุง 1", text)
+            self.assertIn("500.00", text)
+        self.assertEqual(self.runner().run("reconcile", check).delivered, 0)
+        self.assertEqual(self.runner().run("daily", check.replace(hour=21)).delivered, 1)
+        self.assertIn("ยืนยันย้อนหลัง", self.sender.sent[-1][2])
+        rows[1][9] = "500.00"
+        self.reader._session.projects.append(["p3","Unused","customer","active","","",""])
+        self.assertEqual(self.runner().run("reconcile", check.replace(day=4)).delivered, 0)
+        rows[1][5:7] = ["p2", "โกดัง"]
+        self.assertEqual(self.runner().run("reconcile", check.replace(month=4)).delivered, 6)
+        self.assertIn("ฉบับปรับปรุง 2", self.sender.sent[-3][2])
+        rows[1][15] = "deleted"
+        self.assertEqual(self.runner().run("reconcile", check.replace(month=5)).delivered, 6)
+        self.assertIn("ฉบับปรับปรุง 3", self.sender.sent[-3][2])
+        self.assertNotIn("500.00", self.sender.sent[-3][2])
+
+    def test_previous_year_manual_history_is_separate_and_read_only(self):
+        now = datetime.fromisoformat("2027-01-01T00:20+07:00")
+        for code in ("m:2026-09", "w:2026-09-06"):
+            self.assertEqual(self.runner().run_history(now, code, code).delivered, 3)
+            self.assertIn("500.00", self.sender.sent[-3][2])
+            self.assertEqual(self.runner().run_history(now, code, code).delivered, 0)
+        for code in ("m:2027-01", "w:2027-01-03", "m:2026-13", "w:2026-09-05", "m:../file"):
+            with self.assertRaises(ValueError):
+                self.runner().run_history(now, code, "test")
+        self.assertEqual(self.runner().run("reconcile", now).delivered, 0)
+        self.assertEqual(len(self.sender.sent), 6)
+
+    def test_interrupted_revision_reuses_frozen_totals_then_issues_next_change(self):
+        row = self.reader._session.transactions[1]
+        row[2] = "2026-09-03"
+        self.runner().run("monthly", datetime.fromisoformat("2026-09-30T21:20+07:00"))
+        now = datetime.fromisoformat("2026-10-01T00:10+07:00")
+        row[9] = "600.01"
+        send = self.sender.send_document
+
+        def reject(*args):
+            self.sender.send_document = send
+            raise reporting.DefinitiveDeliveryError("rejected")
+
+        self.sender.send_document = reject
+        with self.assertRaises(reporting.DefinitiveDeliveryError):
+            self.runner().run("reconcile", now)
+        self.assertIn("600.01", self.sender.sent[-1][2])
+        row[9] = "700.02"
+        rendered = []
+        build = self.artifacts.build_html
+
+        def capture(report):
+            rendered.append(str(report.income))
+            return build(report)
+
+        self.artifacts.build_html = capture
+        self.assertEqual(self.runner().run("reconcile", now).delivered, 5)
+        self.assertEqual(rendered, ["600.01", "700.02"])
+        self.assertEqual(self.runner().run("reconcile", now).delivered, 0)
+        self.assertEqual(len([m for m in self.sender.sent if m[0]=="text"]), 3)
+
+    def test_ambiguous_revision_is_blocked_without_blocking_other_period(self):
+        row = self.reader._session.transactions[1]
+        row[2] = "2027-01-31"
+        for kind in ("monthly", "weekly"):
+            self.runner().run(kind, datetime.fromisoformat("2027-01-31T21:20+07:00"))
+        row[9] = 501
+        self.sender.ambiguous_once = True
+        now = datetime.fromisoformat("2027-02-01T00:10+07:00")
+        for _ in range(2):
+            with self.assertRaises(reporting.AmbiguousDeliveryError):
+                self.runner().run("reconcile", now)
+            self.assertEqual(len(self.sender.sent), 5 + 1 + 3)
+
+    def test_legacy_delivered_week_discovers_only_later_confirmations(self):
+        row = self.reader._session.transactions[1]
+        row[2], row[17] = "2026-09-03", "2026-09-06T21:11+07:00"
+        before = datetime.fromisoformat("2026-09-06T21:10+07:00")
+        ledger = reporting.DeliveryLedger(self.ledger_path, clock=before.timestamp)
+        for dest in ("telegram:synthetic-chat", "telegram:other"):
+            for artifact in ("telegram_text", "html_attachment"):
+                key = ledger.ensure("weekly", "2026-08-31_2026-09-06", dest, artifact, 0)
+                claim = ledger.claim(key)
+                ledger.mark_external_attempt(claim)
+                ledger.mark_delivered(claim, "test")
+        now = datetime.fromisoformat("2026-09-07T00:10+07:00")
+        self.assertEqual(self.runner().run("reconcile", now).delivered, 3)
+        self.assertFalse(ledger.latest_editions("telegram:other"))
+        self.assertIn("500.00", self.sender.sent[0][2])
+        self.assertEqual(self.runner().run("reconcile", now).delivered, 0)
+
+    def test_two_scans_cannot_issue_duplicate_or_stale_revision(self):
+        now = datetime.fromisoformat("2026-09-30T21:20+07:00")
+        self.runner().run("monthly", now)
+        ledger = reporting.DeliveryLedger(self.ledger_path)
+        dest = "telegram:synthetic-chat"
+        head = ledger.latest_editions(dest)["m:2026-09"]
+        self.reader._session.transactions[1][9] = "502.01"
+        report = reporting.aggregate_report("monthly", reporting.reporting_period("monthly", now),
+                                            *self.reader.read())
+        entry = ledger.save_edition(dest, report, 4096, head)
+        self.assertEqual(entry["revision"], 1)
+        self.assertIsNone(ledger.save_edition(dest, report, 4096, head))
+        self.assertEqual(self.runner().run("reconcile", datetime.fromisoformat(
+            "2026-10-01T00:10+07:00")).delivered, 3)
+        self.assertIsNone(ledger.save_edition(dest, report, 4096, head))
+
+    def test_history_replay_cannot_append_changed_chunks(self):
+        now = datetime.fromisoformat("2027-01-01T00:20+07:00")
+        self.runner().run_history(now, "m:2026-09", "first")
+        self.reader._session.transactions[1][9] = "6500"
+        with self.assertRaises(reporting.ReportingError):
+            self.runner(telegram_limit=80).run_history(now, "m:2026-09", "first")
+        self.assertEqual(len(self.sender.sent), 3)
+        self.assertEqual(self.runner().run_history(now, "m:2026-09", "second").delivered, 3)
+        self.assertIn("6,500.00", self.sender.sent[-3][2])
+
+    def test_legacy_unchanged_and_incomplete_periods_do_not_send(self):
+        row = self.reader._session.transactions[1]
+        row[17] = "2026-09-04T12:00+07:00"
+        ledger = reporting.DeliveryLedger(self.ledger_path,
+            clock=datetime.fromisoformat("2026-09-30T21:20+07:00").timestamp)
+        for kind, key, artifacts in [("monthly","2026-09",("telegram_text","html_attachment","pdf_attachment")),
+                                     ("weekly","2026-08-31_2026-09-06",("telegram_text",))]:
+            for artifact in artifacts:
+                slot = ledger.ensure(kind, key, "telegram:synthetic-chat", artifact, 0)
+                claim = ledger.claim(slot)
+                ledger.mark_external_attempt(claim)
+                ledger.mark_delivered(claim, "ok")
+        now = datetime.fromisoformat("2026-10-01T00:10+07:00")
+        self.assertEqual(self.runner().run("reconcile", now).delivered, 0)
+        self.assertEqual(list(ledger.latest_editions("telegram:synthetic-chat")), ["m:2026-09"])
+        row[9] = "500.01"
+        self.assertEqual(self.runner().run("reconcile", now).delivered, 3)
+        self.assertIn("500.01", self.sender.sent[0][2])
+
+    def test_unchanged_reordered_rows_and_month_without_week_change(self):
+        rows = self.reader._session.transactions
+        rows[1][2] = "2027-01-31"
+        for kind in ("weekly","monthly"):
+            self.runner().run(kind, datetime.fromisoformat("2027-01-31T21:20+07:00"))
+        self.reader._session.projects[1:] = reversed(self.reader._session.projects[1:])
+        now = datetime.fromisoformat("2027-02-01T00:10+07:00")
+        self.assertEqual(self.runner().run("reconcile", now).delivered, 0)
+        extra = list(rows[1])
+        extra[0], extra[2], extra[7:10] = "later", "2027-01-01", ["expense", "labor", "39.10"]
+        rows.append(extra)
+        self.assertEqual(self.runner().run("reconcile", now).delivered, 3)
+        self.assertIn("460.90", self.sender.sent[-3][2])
+        extra[8] = "rent"
+        self.assertEqual(self.runner().run("reconcile", now).delivered, 3)
+        self.assertIn("ค่าเช่า", self.sender.sent[-3][2])
+
+    def test_duplicate_across_months_or_invalid_status_stops_revision(self):
+        rows = self.reader._session.transactions
+        self.runner().run("monthly", datetime.fromisoformat("2026-09-30T21:20+07:00"))
+        now = datetime.fromisoformat("2026-10-01T00:10+07:00")
+        rows.append(rows[1].copy())
+        rows[1][2] = "2026-08-02"
+        for state in ("confirmed", "unknown"):
+            rows[1][15] = state
+            with self.assertRaises(reporting.MalformedSheetRowError):
+                self.runner().run("reconcile", now)
+            self.assertEqual(len(self.sender.sent), 3)
+
     def test_daily_restart_suppresses_duplicate_text_chunks(self):
         now = datetime(2026, 9, 3, 14, 0, tzinfo=timezone.utc)
         first = self.runner().run("daily", now)

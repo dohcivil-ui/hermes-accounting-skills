@@ -1283,7 +1283,8 @@ class TelegramTransactionWiringTests(unittest.TestCase):
             asyncio.run(Adapter()._handle_text_message(update, None))
 
         with patch.dict(sys.modules, {"menu_adapter":fake,
-                                      "telegram":types.SimpleNamespace(ReplyKeyboardMarkup=keyboard)}), \
+                                      "telegram":types.SimpleNamespace(ReplyKeyboardMarkup=keyboard,
+                                          InlineKeyboardButton=Mock(), InlineKeyboardMarkup=Mock())}), \
              patch.dict(os.environ, {"LEKZA_RUNTIME_ENV":"staging"}, clear=True), \
              patch.object(plugin, "_validate_staging_actor"), \
              patch.object(plugin, "_load_runtime_module") as pilot, \
@@ -1306,21 +1307,22 @@ class TelegramTransactionWiringTests(unittest.TestCase):
             message.reply_text.reset_mock()
             send("เมนู")
             menu = keyboard.call_args.args[0]
-            self.assertEqual([2, 2, 2], list(map(len, menu)))
+            self.assertEqual([2, 2, 2, 1], list(map(len, menu)))
+            self.assertEqual(menu[-1], ["🗓 รายงานย้อนหลัง"])
             self.assertTrue(keyboard.call_args.kwargs["is_persistent"])
             for row in menu:
                 for label in row:
                     send(label)
             pdf.assert_called_once_with("42", None, "77")
             self.assertEqual(summary.call_count, 4)
-            self.assertEqual(message.reply_text.await_count, 6)
+            self.assertEqual(message.reply_text.await_count, 7)
             message.chat_id = -42
             self.assertEqual(command("/start"), "delegated")
             send("เมนู")
             send(menu[2][1])
             message.chat_id = message.from_user.id = 43
             send(menu[1][0])
-            self.assertEqual(message.reply_text.await_count, 6)
+            self.assertEqual(message.reply_text.await_count, 7)
             self.assertEqual(summary.call_count, 4)
             self.assertEqual(pdf.call_count, 1)
             controller.assert_not_called()
@@ -1337,6 +1339,58 @@ class TelegramTransactionWiringTests(unittest.TestCase):
             asyncio.run(Adapter()._handle_callback_query(types.SimpleNamespace(callback_query=callback), None))
             service.confirm.assert_called_once_with("job:yes:synthetic", "42")
             callback.edit_message_text.assert_awaited_once()
+
+    def test_history_navigation_and_authorization_on_every_click(self):
+        from datetime import datetime
+        plugin = load_module("history_wiring", PLUGIN_PATH)
+        now = datetime.fromisoformat("2027-01-01T00:01+07:00")
+
+        class Adapter:
+            async def _handle_callback_query(self, update, context):
+                raise AssertionError("history reached agent")
+
+            async def _handle_text_message(self, update, context):
+                raise AssertionError("history reached agent")
+
+        fake = types.SimpleNamespace(TelegramAdapter=Adapter)
+        telegram = types.SimpleNamespace(InlineKeyboardButton=lambda label, callback_data: callback_data,
+                                         InlineKeyboardMarkup=lambda rows: sum(rows, []))
+        msg = types.SimpleNamespace(chat_id=42, reply_text=AsyncMock())
+        query = types.SimpleNamespace(id="qa", from_user=types.SimpleNamespace(id=42), message=msg,
+                                      answer=AsyncMock(), edit_message_text=AsyncMock())
+
+        def click(data):
+            query.data = data
+            asyncio.run(Adapter()._handle_callback_query(types.SimpleNamespace(callback_query=query), None))
+
+        with patch.dict(sys.modules, {"history_adapter":fake, "telegram":telegram}), patch.dict(
+                os.environ, {"LEKZA_RUNTIME_ENV":"staging"}, clear=True), patch.object(
+                plugin, "_menu_owner") as owner, patch.object(plugin, "_validate_report_actor") as auth, patch.object(
+                plugin, "_run_history") as deliver, patch.object(plugin, "datetime") as clock:
+            self.assertTrue(plugin._patch_module("history_adapter"))
+            clock.now.return_value = now
+            title, options = plugin._history_keyboard("start", now)
+            self.assertIn("2570", title)
+            self.assertIn("hist:m:2026-12", options)
+            self.assertIn("hist:w:2026-12-27", options)
+            click("hist:y:2026")
+            self.assertIn("hist:pick:2026-02", query.edit_message_text.await_args.kwargs["reply_markup"])
+            click("hist:pick:2026-02")
+            options = query.edit_message_text.await_args.kwargs["reply_markup"]
+            self.assertIn("hist:w:2026-02-01", options)
+            self.assertIn("hist:m:2026-02", options)
+            for invalid in ("hist:w:2026-02-04", "hist:m:2027-01", "hist:y:9999", "hist:pick:../"):
+                click(invalid)
+            owner.side_effect = PermissionError()
+            click("hist:m:2026-12")
+            owner.side_effect = None
+            auth.side_effect = PermissionError()
+            click("hist:m:2026-12")
+            deliver.assert_not_called()
+            auth.side_effect = None
+            query.answer.side_effect = TimeoutError()
+            click("hist:w:2026-02-01")
+            deliver.assert_called_once_with("42", now, "w:2026-02-01", "qa")
 
     def test_staging_menu_reads_confirmed_current_month_across_books(self):
         from datetime import datetime, timezone

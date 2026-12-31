@@ -133,7 +133,7 @@ existing OCR result and does not contain an OCR client or make network calls.
 ## Scheduled reporting
 
 `skills/accounting/scheduled-project-report/scripts/run_report.py` is the cron
-entrypoint for daily, weekly, and monthly reports. Its reporting module reads
+entrypoint for daily, weekly, monthly and reconcile jobs. Its reporting module reads
 the frozen `Projects` and `Transactions` schemas through a read-only Sheets
 adapter, calculates all calendar periods in `Asia/Bangkok`, renders Telegram
 text plus the required HTML/PDF artifacts, and coordinates delivery through a
@@ -160,6 +160,24 @@ and Thai PDF renderer, but bypasses schedule gates and delivers only a transient
 PDF. Its ledger namespace includes the inbound Telegram message identity, so a
 message replay cannot duplicate the PDF or collide with scheduled month-end
 delivery and archive identities.
+
+### Closed periods in v0.3.7
+
+Weekly and monthly delivery freezes the project aggregates and chunk limit
+in the external delivery ledger. The ledger contains sensitive project and
+payee totals and requires the same protection as the book. Each edition
+belongs to one destination and period. A daily reconciliation reads the
+verified book once and compares closed weeks and months. It ignores empty
+project additions, row order and money formatting. A changed total, count,
+project allocation, expense category or payee breakdown creates a numbered
+edition. A write transaction checks the previous edition before reserving
+another number. Telegram delivery happens outside SQLite transactions.
+
+An unfinished set resumes from the saved aggregate before any newer version.
+The existing delivery claims protect each chunk and attachment. An unknown
+outcome blocks that set pending review. Original monthly PDFs remain in place.
+A private history request recomputes confirmed data with no writes to the
+book. A callback replay can only resume its own unchanged request.
 
 ## Trust boundaries
 
@@ -298,5 +316,5 @@ recovering a visible prompt over permanently suppressing it.
 The button plugin validates that Hermes exposes callable
 `_handle_callback_query` and `_handle_text_message` handlers before changing the
 adapter class. An incompatible adapter is left untouched and emits an explicit
-diagnostic. Callback data outside the `lk:` namespace always delegates to the
-original Hermes callback handler.
+diagnostic. Company mode reserves `job:` and `hist:` alongside `lk:`. Other callbacks
+follow the existing Hermes delegation and owner checks.
