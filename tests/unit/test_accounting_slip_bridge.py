@@ -1356,6 +1356,47 @@ class AccountingSlipBridgeTests(unittest.TestCase):
                 )
                 self.assertEqual(normalized["parsed"]["reference_no"], expected)
 
+    def test_akson_thai_reference_number_label(self):
+        reference = "202612309876543201"
+        for text in (
+            f"เลขที่อ้างอิง {reference}",
+            f"**เลขที่อ้างอิง:** **{reference}**",
+            f"เลขที่บัญชี 111222333\nเลขที่อ้างอิง：{reference}",
+        ):
+            with self.subTest(text=text):
+                result = self.module._normalize_ocr_result_for_handoff({
+                    "parsed": {"amount": 1250.50}, "raw_ocr_text": text,
+                })
+                self.assertEqual(result["parsed"]["reference_no"], reference)
+
+    def test_thai_reference_preserves_prefix_and_does_not_fill_blank_payee(self):
+        for row, reference in (
+            ("**เลขที่อ้างอิง:** **REF-123456**", "REF-123456"),
+            ("- **เลขที่อ้างอิง:** **REF123456**", "REF123456"),
+            ("เลขที่อ้างอิง#ABC123", "ABC123"),
+            ("เลขที่อ้างอิง-ABC123", "ABC123"),
+        ):
+            result = self.module._normalize_ocr_result_for_handoff({
+                "raw_ocr_text": f"ผู้รับ:\n{row}",
+            })
+            self.assertEqual(result["parsed"]["reference_no"], reference)
+            self.assertNotIn("payee", result["parsed"])
+            self.assertIn("payee", result["manual_ocr_fields"])
+
+    def test_empty_thai_reference_does_not_take_account_or_next_row_amount(self):
+        for text in (
+            "เลขที่บัญชี 111222333", "เลขที่อ้างอิง:\n1250.50 บาท",
+            "ไม่มีเลขที่อ้างอิง 1250.50 บาท", "เลขที่อ้างอิง: N/A",
+            "เลขที่อ้างอิง: 1250.50 บาท", "เลขที่อ้างอิง: 1250 บาท",
+            "เลขที่อ้างอิง ABC123\nเลขที่อ้างอิง DEF456",
+            "เลขที่อ้างอิง: 30/12/2569", "เลขที่อ้างอิง: 2026-12-30",
+        ):
+            with self.subTest(text=text):
+                result = self.module._normalize_ocr_result_for_handoff({
+                    "parsed": {"amount": 1250.50}, "raw_ocr_text": text,
+                })
+                self.assertNotIn("reference_no", result["parsed"])
+
     def test_ocr_normalization_handles_aksonocr_markdown_reference_fixture(self):
         fixture = json.loads(
             MARKDOWN_REFERENCE_FIXTURE.read_text(encoding="utf-8")
