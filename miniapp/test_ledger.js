@@ -23,6 +23,34 @@ test('money and dates',()=>{
   for(const [period,count] of [['today',1],['week',3],['month',3]])assert.equal(L.range(rows,period,r.date).length,count)
   assert.equal(L.range(['09','10'].map(d=>({...r,date:'2026-12-'+d})),'week',r.date)[0].date,'2026-12-10')
 })
+test('six periods, Bangkok year boundary, leap day and unknown confirmation',()=>{
+  const end='2027-01-01'
+  const rows=['2026-12-01','2026-12-25','2026-12-26','2026-12-31','2027-01-01','2027-01-02'].map((date,i)=>
+    Object.freeze({...r,id:String(i),date,confirmed:true,recordedDate:i===3?end:i===0?null:date}))
+  for(const [period,slips,recorded] of [['today','4','34'],['week','234','234'],['month','4','34'],
+    ['previous','0123','12'],['custom','0123','12'],['all','012345','012345']]){
+    for(const [basis,expected] of [['date',slips],['recordedDate',recorded]]){
+      const result=L.range(rows,period,end,basis,'2026-12')
+      assert.equal(result.map(r=>r.id).join(''),expected)
+      assert.equal(L.totals(result).expense,expected.length*100)
+    }
+  }
+  assert.deepEqual(L.bounds('previous','2028-03-01'),['2028-02-01','2028-02-29'])
+  assert.deepEqual(L.bounds('custom',end,'2027-02'),['2027-02-01','2027-02-28'])
+  assert.throws(()=>L.bounds('custom',end,'2027-13'))
+  assert.equal(rows[3].date,'2026-12-31')
+})
+test('first confirmation survives edits, and imports only use timezone-aware confirmed_at',()=>{
+  const [draft]=L.save([],r,'demo')
+  assert.equal(draft.recordedDate,null)
+  const [saved]=L.save([draft],{...draft,confirmed:true},'demo')
+  assert.equal(saved.recordedDate,L.today())
+  const prior={...saved,recordedDate:'2025-02-03'}
+  assert.equal(L.save([prior],{...prior,category:'new'},'demo')[0].recordedDate,prior.recordedDate)
+  const csv=L.columns.join(',')+'\n'+'id,A,2026-12-16,a,b,PILOT-01,project,income,cat,1.01,,,,,,confirmed,,'
+  assert.equal(L.csv(csv+'2026-12-31T17:00:00Z')[0].recordedDate,'2027-01-01')
+  assert.equal(L.csv(csv+'2026-12-31T17:00:00')[0].recordedDate,null)
+})
 test('strict frozen import and omitted sensitive columns',()=>{
   const head=L.columns.join(',')+'\r\n'
   const line='id,A,2026-12-16,a,b,PILOT-01,project,income,cat,1.01,"ทดสอบ,\nสองบรรทัด",,demo,private,hidden,confirmed,,\n'
