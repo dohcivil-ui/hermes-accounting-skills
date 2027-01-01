@@ -250,15 +250,21 @@ def site_hint(text, projects):
         return None, True
     tokens = set(re.findall(r"[ก-๎]+", text))
     matches = set()
+    facilities = set()
     for project in projects - {GENERAL}:
         parts = _HOSPITAL.split(normalize(project), maxsplit=1)
         if len(parts) != 2 or not parts[1]:
             continue
         facility, place = (x.strip() for x in parts)
-        if (not locations and len(facility) >= 6 and facility in tokens and facility not in {"อาคาร", "ก่อสร้าง"}
-                or not locations and len(place) >= 5 and place in tokens
+        if len(facility) >= 6 and facility in tokens and facility not in {"อาคาร", "ก่อสร้าง"}:
+            facilities.add(project)
+        if (not locations and len(place) >= 5 and place in tokens
                 or any(place == word or _close_site(place, word) for word in locations)):
             matches.add(project)
+    if facilities:
+        if locations or matches:
+            return unique(matches & facilities), True
+        return unique(facilities), True
     return unique(matches), bool(matches or _HOSPITAL.search(text))
 
 
@@ -451,11 +457,10 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                     existing = catalog.get(proposed.get("project_id"))
                     if existing and existing["state"] == "active":
                         proposed.update(project=existing["name"], new_project=0)
-                        if not project_hint(caption or "", active_projects(catalog))[1]:
-                            fields = dict(r["ocr_fields"], suggested_project_id=proposed["project_id"])
-                            proposed["ocr_fields_json"] = json.dumps(fields, ensure_ascii=False)
                     elif existing or not proposed.get("new_project"):
                         proposed.update(project=None, project_id=None, new_project=0)
+                    if proposed.get("project_id") and not project_hint(caption or "", active_projects(catalog))[1]:
+                        proposed["project_suggested"] = 1
                 except Exception:
                     proposed.update(project=None, project_id=None, new_project=0)
             try:
@@ -466,10 +471,8 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                 return flow._view(flow.get_transaction(view["transaction_id"], **actor))
 
         def advance(self, r, actor, changes):
-            if "project_id" in changes and "ocr_fields_json" not in changes and "suggested_project_id" in r["ocr_fields"]:
-                fields = dict(r["ocr_fields"])
-                fields.pop("suggested_project_id")
-                changes["ocr_fields_json"] = json.dumps(fields, ensure_ascii=False)
+            if "project_id" in changes:
+                changes.setdefault("project_suggested", 0)
             draft = {**r, **changes}
             if draft.get("entry_mode") or not draft.get("project_id"):
                 state = "waiting_project"
@@ -595,14 +598,13 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                           not any(unicodedata.category(c).startswith("C") for c in note))
                     fields = dict(r["ocr_fields"], note="" if note == "ล้างหมายเหตุ" else note)
                     changes = dict(entry_mode=None)
-                    if jobs and (not r.get("project_id") or fields.get("suggested_project_id") == r["project_id"]):
+                    if jobs and (not r.get("project_id") or r.get("project_suggested")):
                         active = active_projects(jobs.catalog(r["company_id"]))
                         project, _ = project_hint(fields["note"], active)
-                        fields.pop("suggested_project_id", None)
                         changes.update(project=None, project_id=None, new_project=0)
                         if project in active:
                             changes.update(project=project, project_id=project_id(r["company_id"], project))
-                            fields["suggested_project_id"] = changes["project_id"]
+                            changes["project_suggested"] = 1
                     changes["ocr_fields_json"] = json.dumps(fields, ensure_ascii=False)
                     self.advance(r, actor, changes)
                     flow.clear_manual_selection(transaction_id, **actor)

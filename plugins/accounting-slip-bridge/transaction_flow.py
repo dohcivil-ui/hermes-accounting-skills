@@ -58,6 +58,7 @@ MUTABLE_STATE_COLUMNS = {
     "selected_user_id",
     "entry_mode",
     "new_project",
+    "project_suggested",
     "history_json",
     "current_state",
     "drive_file_id",
@@ -330,6 +331,7 @@ class SQLiteStateStore:
         migrations = {
             "company_id": "TEXT",
             "project_id": "TEXT",
+            "project_suggested": "INTEGER NOT NULL DEFAULT 0",
             "drive_upload_id": "TEXT",
             "sheets_claim_owner": "TEXT",
             "sheets_claim_expires_at": "TEXT",

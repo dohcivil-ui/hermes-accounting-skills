@@ -403,3 +403,20 @@ class PilotTests(unittest.TestCase):
         self.choose(tx, "แก้หมายเหตุ")
         self.ctrl.handle_manual_message("ค่าแรงงวดสอง รพ.ตัวอย่างใต้", **self.actor)
         self.assertEqual(north, self.flow.get_transaction(tx, **self.actor)["project"])
+
+    def test_new_project_suggestion_is_rechecked_after_note_edit(self):
+        north, south = "อาคารใหม่ รพ ตัวอย่างเหนือ", "คลินิกใหม่ รพ ตัวอย่างใต้"
+        self.assertEqual((None,True), routes.project_hint("อาคารใหม่ รพ ตัวอย่างใต้", {north,south}))
+        jobs = Mock()
+        jobs.catalog.return_value = {routes.project_id("PILOT-01", n): dict(name=n, state="active")
+                                     for n in (north, south, routes.GENERAL)}
+        self.ctrl = routes.controller(wiring, google, self.flow, Mock(), [], lambda: None,
+            dict(books=BOOKS, owner="owner"), Mock(), jobs=jobs)
+        tx = self.begin(payer="Alpha", note="ค่าแรง โครงการ: สนามใหม่")
+        self.assertTrue(self.flow.get_transaction(tx, **self.actor)["new_project"])
+        self.choose(tx, "แก้หมายเหตุ")
+        revised = self.ctrl.handle_manual_message("ค่าแรง รพ.ตัวอย่างใต้", **self.actor)
+        self.assertIn(south, revised["prompt"]["text"])
+        row = self.flow.get_transaction(tx, **self.actor)
+        self.assertFalse(row["new_project"])
+        self.assertNotIn("suggested_project_id", row["ocr_fields"])
