@@ -128,3 +128,27 @@ Telegram request returns to `pending` and can retry. An interrupted or ambiguous
 external call remains `delivering` because Telegram Bot API has no idempotency
 key; do not reset it blindly, since doing so can duplicate a message or
 attachment. Reconcile the destination and ledger before any manual recovery.
+
+## TSK overnight verification
+
+Install report_watch.py alongside run_report.py from the approved release.
+Use a separate no-agent Hermes wrapper with the existing production bootstrap,
+company guard and environment. Run report_watch.py with no arguments once
+daily at 00:17 Asia/Bangkok and deliver stdout locally. The script sends
+one private Telegram summary directly. Use --preview in the private terminal
+for a read-only check without a send. The first scheduled check needs a real
+00:10 execution. A direct rehearsal cannot satisfy that check.
+
+The watch validates scheduled execution receipts, daily and due period
+deliveries, the live SQLite and Sheets owner index and closed-period snapshots.
+It reports yesterday by slip date at check time. Confirmations after the
+reconciliation read can create temporary differences. Separate history requests
+are valid. An extra attempt, an unfinished send or an incomplete log requires
+review. The delivery ledger cannot detect messages sent outside this system.
+
+Keep state/watch.db private and persistent across restarts. An ambiguous send
+is never replayed automatically. Check the private chat before recovery.
+If the host, scheduler, identity binding or Telegram is down, the alert itself
+may be absent. Check the local job result on missing notices. For rollback,
+pause only the watch job, preserve its database, and revert to v0.3.7.
+The four original jobs and the bot do not need a restart.
