@@ -115,7 +115,7 @@ def _sanitized_ocr_result(result, content_sha256, perceptual_hash):
     result = result if isinstance(result, dict) else {}
     parsed = result.get("parsed") if isinstance(result.get("parsed"), dict) else {}
     manual = result.get("manual_ocr_fields")
-    blocked = [field for field in ("amount", "date", "payee", "payer")
+    blocked = [field for field in ("amount", "date", "payee", "payer", "note")
                if isinstance(manual, list) and field in manual]
     meter = result.get("ocr_meter")
     usage = {}

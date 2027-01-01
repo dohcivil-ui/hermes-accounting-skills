@@ -1156,6 +1156,63 @@ class TelegramTransactionWiringTests(unittest.TestCase):
             ))
         return query
 
+    def test_company_double_tap_one_write_and_receipt_before_refresh(self):
+        payload = self.callback(self.advance_to_review(), "confirm")
+        plugin = load_module("lekza_progress_test", PLUGIN_PATH)
+        class Adapter:
+            async def _handle_callback_query(self, update, context):
+                raise AssertionError
+            async def _handle_text_message(self, update, context):
+                pass
+        module = types.SimpleNamespace(TelegramAdapter=Adapter,
+            InlineKeyboardButton=lambda label, **kw: label, InlineKeyboardMarkup=lambda rows: rows)
+        delivered = threading.Event()
+        edits = []
+        async def edit(**kwargs):
+            edits.append(kwargs["text"])
+            delivered.set()
+        query = types.SimpleNamespace(data=payload, from_user=types.SimpleNamespace(id=2002),
+            message=types.SimpleNamespace(chat_id=1001, reply_text=AsyncMock(), reply_markup="original"),
+            answer=AsyncMock(), edit_message_reply_markup=AsyncMock(), edit_message_text=edit)
+        update = types.SimpleNamespace(callback_query=query)
+        calls = []
+        def save(data, feedback, **actor):
+            calls.append(data)
+            feedback("saving")
+            prompt = dict(current_state="confirmed", text="saved", buttons=[])
+            feedback(prompt)
+            calls.append(delivered.wait(2))
+            return dict(ok=True, prompt=prompt)
+        ctrl = types.SimpleNamespace(company_pilot=True, handle_callback=save)
+        plugin._set_controller_for_tests(ctrl)
+        async def run():
+            dispatch = Adapter()._handle_callback_query
+            await asyncio.gather(dispatch(update, None), dispatch(update, None))
+            self.assertEqual(calls, [payload, True])
+            self.assertEqual(edits, ["saved"])
+            query.edit_message_reply_markup.assert_awaited_once()
+            self.assertIn("กำลังบันทึก", str(query.edit_message_reply_markup.await_args))
+            query.message.reply_text.assert_not_awaited()
+            def interrupted(data, feedback, **actor):
+                feedback("saving")
+                raise TimeoutError
+            ctrl.handle_callback = interrupted
+            await dispatch(update, None)
+            query.edit_message_reply_markup.assert_awaited_with(reply_markup="original")
+            query.message.reply_text.assert_awaited_once()
+            def failed(data, feedback, **actor):
+                feedback("saving")
+                return dict(ok=False, prompt=dict(current_state="failed", text="retry",
+                    buttons=[dict(label="again",callback_data="lk:retry")]))
+            ctrl.handle_callback = failed
+            query.edit_message_text = AsyncMock(side_effect=TimeoutError)
+            await dispatch(update, None)
+            query.message.reply_text.assert_awaited_with(text="retry", reply_markup=[["again"]], parse_mode=None)
+        with patch.dict(sys.modules, {"progress_adapter": module}), patch.dict(
+                os.environ, {"LEKZA_RUNTIME_ENV": "production"}, clear=True):
+            self.assertTrue(plugin._patch_module("progress_adapter"))
+            asyncio.run(run())
+
     def test_confirm_ack_timeout_and_replay_save_once(self):
         payload = self.callback(self.advance_to_review(), "confirm")
         query = self._dispatch_review(payload, answer_error=TimeoutError())

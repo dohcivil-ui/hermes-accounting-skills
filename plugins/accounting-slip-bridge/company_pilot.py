@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
+import time
 import unicodedata
 
 ROOT = Path("/data/lekza-staging")
@@ -226,7 +227,55 @@ def party_key(value):
     return re.sub(r"^(?:ห้างหุ้นส่วนจำกัด|ห้างหุ้นส่วนจํากัด|หจก|หสจก)", "", text)
 
 
+_HOSPITAL = re.compile(r"(?<![a-z])(?:โรงพยาบาล|ร\s*\.?\s*พ\.?|sw)(?![a-z])\s*", re.I)
+_SITE = re.compile(_HOSPITAL.pattern + r"([ก-๎]{2,60})", re.I)
+
+
+def _close_site(a, b):
+    """At most two OCR edits in a long, explicitly labelled Thai site name."""
+    if min(len(a), len(b)) < 6 or abs(len(a)-len(b)) > 2 or a[-3:] != b[-3:]:
+        return False
+    limit = 2 if max(len(a), len(b)) >= 9 else 1
+    row = list(range(len(b)+1))
+    for i, x in enumerate(a, 1):
+        prev, row = row, [i]
+        for j, y in enumerate(b, 1):
+            row.append(min(prev[j]+1, row[-1]+1, prev[j-1]+(x != y)))
+    return row[-1] <= limit
+
+
+def site_hint(text, projects):
+    text = normalize(text)
+    locations = _SITE.findall(text)
+    if len(set(locations)) > 1:
+        return None, True
+    tokens = set(re.findall(r"[ก-๎]+", text))
+    matches = set()
+    facilities = set()
+    for project in projects - {GENERAL}:
+        parts = _HOSPITAL.split(normalize(project), maxsplit=1)
+        if len(parts) != 2 or not parts[1]:
+            continue
+        facility, place = (x.strip() for x in parts)
+        if len(facility) >= 6 and facility in tokens and facility not in {"อาคาร", "ก่อสร้าง"}:
+            facilities.add(project)
+        if (not locations and len(place) >= 5 and place in tokens
+                or any(place == word or _close_site(place, word) for word in locations)):
+            matches.add(project)
+    if facilities:
+        if locations or matches:
+            return unique(matches & facilities), True
+        return unique(facilities), True
+    return unique(matches), bool(matches or _HOSPITAL.search(text))
+
+
+def active_projects(catalog):
+    return {j["name"] for j in catalog.values() if j["state"] == "active"}
+
+
 def project_hint(text, projects):
+    if len(set(_SITE.findall(normalize(text)))) > 1 or (GENERAL in text and _HOSPITAL.search(text)):
+        return None, True
     marked = re.findall(r"(?:^|[|;\s])(?:โครงการ|project\b|ไซต์งาน)[ \t]*[:=]?[ \t]*([^|;\n]+)", text, re.I)
     if marked:
         names = []
@@ -236,16 +285,25 @@ def project_hint(text, projects):
                 project = name(raw.strip())
             except ValueError:
                 return None, True
-            names.append(next((p for p in projects if normalize(p) == normalize(project)), project))
+            exact = next((p for p in projects if normalize(p) == normalize(project)), None)
+            alias, hinted = site_hint(project, projects)
+            if not exact and hinted and not alias:
+                return None, True
+            names.append(exact or alias or project)
         return unique(names), True
     text = normalize(text)
     matches = {p for p in projects | {GENERAL}
                if len(normalize(p)) >= 4 and re.search(
-                   r"(?<![a-z0-9])" + re.escape(normalize(p)) + r"(?![a-z0-9])", text)}
-    return unique(matches), bool(matches)
+                   r"(?<![a-z0-9ก-๎])" + re.escape(normalize(p)) + r"(?![a-z0-9ก-๎])", text)}
+    if matches:
+        alias, hinted = site_hint(text, projects)
+        if hinted and not any(_HOSPITAL.search(p) for p in matches) and alias not in matches:
+            return None, True
+        return unique(matches), True
+    return site_hint(text, projects)
 
 
-def suggest(books, fields, caption, history):
+def suggest(books, fields, caption, history, *, catalog=None):
     """Only classify from unambiguous evidence. Money/date/reference never come from hints."""
     caption = re.sub(r"\[(?:photo|image|file|media)[^\]]*\]", "", caption or "", flags=re.I).strip()
     note = str(fields.get("note") or "")
@@ -288,20 +346,26 @@ def suggest(books, fields, caption, history):
         if category:
             result["category"] = category
     projects = {r["project"] for r in history if r["company_id"] == company}
+    if catalog is not None:
+        projects = active_projects(catalog)
     project, hinted = project_hint(caption + "\n" + note, projects)
+    if hinted and not project:
+        result["project"] = None
     if not hinted and len(prior) >= 2 and "ทำบุญ/บริจาค" not in categories:
         project = unique(r["project"] for r in prior)
+        if project not in projects or project == GENERAL:
+            project = None
     if project:
         result.update(project=project, project_id=project_id(company, project), new_project=int(project not in projects and project != GENERAL))
     return result
 
 
-def review_proposal(books, fields, caption, history):
+def review_proposal(books, fields, caption, history, *, catalog=None):
     """Only offer defaults inside an identified book with a known direction."""
-    result = suggest(books, fields, caption, history)
+    result = suggest(books, fields, caption, history, catalog=catalog)
     if result.get("transaction_type"):
         code = result["company_id"]
-        if not result.get("project"):
+        if "project" not in result and catalog is None:
             result.update(project=GENERAL, project_id=project_id(code, GENERAL), new_project=0)
         result.setdefault("category", "other")
     return result
@@ -314,6 +378,18 @@ def serialize_writes(path):
     with SAVE_LOCK, Path(path).with_suffix(".company.lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
+
+
+def publish_confirmed(publish):
+    """Retry only the reconciled dashboard export, never a ledger or summary write."""
+    try:
+        publish()
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "Retrying dashboard export after %s", type(exc).__name__)
+        # The viewer rejects a replacement stamped in the same second.
+        time.sleep(2)
+        publish()
 
 
 def controller(wiring, google, flow, fallback, projects, provider, settings, publish, jobs=None):
@@ -344,6 +420,11 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                 saved = pipelines[code].save(transaction_id, **actor)
                 if saved["current_state"] == "confirmed":
                     refresh.failed = None
+                    if getattr(refresh, "receipt", None):
+                        try:
+                            refresh.receipt()
+                        except Exception:
+                            logging.getLogger(__name__).warning("Early receipt unavailable")
                     try:
                         try:
                             if jobs:
@@ -351,10 +432,11 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                         finally:
                             # The exporter independently reconciles both books and
                             # marks the last good view stale if a row is missing.
-                            publish()
-                    except Exception:
+                            publish_confirmed(publish)
+                    except Exception as exc:
                         refresh.failed = transaction_id
-                        logging.getLogger(__name__).warning("Dashboard refresh failed after confirmation")
+                        logging.getLogger(__name__).warning(
+                            "Dashboard refresh failed after confirmation (%s)", type(exc).__name__)
                 return saved
 
     class Pilot(wiring.TelegramTransactionController):
@@ -379,15 +461,20 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
             if (r.get("company_id") is None or r["version"] != 1 or
                     r["current_state"] != "waiting_project" or r.get("initial_prompt_message_id")):
                 return view
-            proposed = review_proposal(books, r["ocr_fields"], caption, self.history(r))
+            history = self.history(r)
+            proposed = review_proposal(books, r["ocr_fields"], caption, history)
             proposed.setdefault("company_id", "")
-            if jobs and proposed.get("project_id"):
+            if jobs and proposed["company_id"]:
                 try:
-                    existing = jobs.catalog(proposed["company_id"]).get(proposed["project_id"])
+                    catalog = jobs.catalog(proposed["company_id"])
+                    proposed = review_proposal(books, r["ocr_fields"], caption, history, catalog=catalog)
+                    existing = catalog.get(proposed.get("project_id"))
                     if existing and existing["state"] == "active":
                         proposed.update(project=existing["name"], new_project=0)
                     elif existing or not proposed.get("new_project"):
                         proposed.update(project=None, project_id=None, new_project=0)
+                    if proposed.get("project_id") and not project_hint(caption or "", active_projects(catalog))[1]:
+                        proposed["project_suggested"] = 1
                 except Exception:
                     proposed.update(project=None, project_id=None, new_project=0)
             try:
@@ -398,6 +485,8 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                 return flow._view(flow.get_transaction(view["transaction_id"], **actor))
 
         def advance(self, r, actor, changes):
+            if "project_id" in changes:
+                changes.setdefault("project_suggested", 0)
             draft = {**r, **changes}
             if draft.get("entry_mode") or not draft.get("project_id"):
                 state = "waiting_project"
@@ -416,7 +505,7 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                 return {wiring._project_token("company/"+code): (book["name"], {"company_id": code})
                         for code, book in books.items()}
             code = r["company_id"]
-            available = ({p["name"] for p in jobs.catalog(code).values() if p["state"] == "active"}
+            available = (active_projects(jobs.catalog(code))
                          if jobs else {GENERAL} | {x["project"] for x in self.history(r) if x["company_id"] == code})
             return {wiring._project_token(project_id(code, p)): (p, {"project": p,
                     "project_id": project_id(code, p), "new_project": 0})
@@ -429,7 +518,7 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
             return {wiring._project_token("date/" + d.isoformat()): d
                     for d in (day, day - timedelta(days=1))}
 
-        def handle_callback(self, payload, **actor):
+        def handle_callback(self, payload, *, feedback=None, **actor):
             try:
                 ident = wiring.decode_callback(payload)
                 r = flow.get_transaction(ident.transaction_id, **actor)
@@ -442,6 +531,12 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                     except ValueError:
                         return dict(ok=False, error_code="correction_pending",
                                     message="กรุณาใช้ /job resume ให้เสร็จก่อน แล้วกดปุ่มเดิมอีกครั้ง")
+                    if (feedback and ident.expected_version == r["version"] and
+                            (action, state) in {("confirm", "waiting_review"), ("retry", "failed")}):
+                        try:
+                            feedback("saving")
+                        except Exception:
+                            logging.getLogger(__name__).warning("Busy indicator unavailable")
                 if r.get("company_id") is None or action in ("cancel","select_manual","retry","confirm"):
                     if r.get("company_id") is not None and action == "confirm" and state == "waiting_review":
                         check(r["company_id"] in books and r["project_id"] == project_id(r["company_id"], name(r["project"])))
@@ -452,7 +547,12 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                                 flow._require_current_version(r, ident.expected_version)
                                 self.advance(r, actor, dict(project=None, project_id=None, new_project=0))
                                 return self._success(r["transaction_id"], actor)
-                    result = super().handle_callback(payload, **actor)
+                    # The router and callback run in the same worker, scoped to this press.
+                    refresh.receipt = (lambda: feedback(self.render(ident.transaction_id, **actor))) if feedback else None
+                    try:
+                        result = super().handle_callback(payload, **actor)
+                    finally:
+                        refresh.receipt = None
                     if (result.get("error_code") == "external_save_failed" and result.get("prompt")
                             and action in ("confirm", "retry")):
                         try:
@@ -467,7 +567,13 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                     chosen = self.date_choices(r)[ident.value_token]
                     return self.handle_manual_input(r["transaction_id"], r["version"], chosen.isoformat(), **actor)
                 check(not r["needs_reference"] and not r["needs_amount"] and r["entry_mode"] != "date")
-                if state == "waiting_review" and action == "manual_project":
+                if r["entry_mode"] == "note":
+                    check(action == "back")
+                    changes = dict(entry_mode=None)
+                elif state in ("waiting_review","waiting_project") and action == "manual_note":
+                    check(r["company_id"] in books and not r["entry_mode"])
+                    changes = dict(entry_mode="note")
+                elif state == "waiting_review" and action == "manual_project":
                     changes = dict(project=None, project_id=None, new_project=0)
                 elif state == "waiting_review" and action == "manual_category":
                     changes = dict(category=None)
@@ -499,7 +605,24 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                     return super().handle_manual_input(transaction_id, expected_version, text,
                         pending_manual_input=pending_manual_input, **actor)
                 flow._require_current_version(r, expected_version)
-                if r["entry_mode"] == "new_project":
+                if r["entry_mode"] == "note":
+                    check(r["current_state"] == "waiting_project" and pending_manual_input is None)
+                    note = " ".join(text.split())
+                    check(0 < len(note) <= 240 and note[0] not in "=+-@" and
+                          not any(unicodedata.category(c).startswith("C") for c in note))
+                    fields = dict(r["ocr_fields"], note="" if note == "ล้างหมายเหตุ" else note)
+                    changes = dict(entry_mode=None)
+                    if jobs and (not r.get("project_id") or r.get("project_suggested")):
+                        active = active_projects(jobs.catalog(r["company_id"]))
+                        project, _ = project_hint(fields["note"], active)
+                        changes.update(project=None, project_id=None, new_project=0)
+                        if project in active:
+                            changes.update(project=project, project_id=project_id(r["company_id"], project))
+                            changes["project_suggested"] = 1
+                    changes["ocr_fields_json"] = json.dumps(fields, ensure_ascii=False)
+                    self.advance(r, actor, changes)
+                    flow.clear_manual_selection(transaction_id, **actor)
+                elif r["entry_mode"] == "new_project":
                     check(r["company_id"] in books and r["current_state"] == "waiting_project")
                     project = name(text)
                     code = project_id(r["company_id"], project)
@@ -540,6 +663,12 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                     dict(label=f"ใช้วันที่ {day:%d/%m/%Y}", callback_data=wiring.encode_callback(
                         transaction_id, r["version"], "select_project", token))
                     for token, day in self.date_choices(r).items()]
+            if code and r["entry_mode"] == "note":
+                prompt["text"] = ("พิมพ์หมายเหตุใหม่ไม่เกิน 240 ตัวอักษร หรือพิมพ์ ล้างหมายเหตุ"
+                                  "\nตรวจโครงการและหมวดอีกครั้งก่อนยืนยัน")
+                prompt["buttons"] = [dict(label="กลับโดยไม่แก้ไข", callback_data=wiring.encode_callback(
+                    transaction_id,r["version"],"back"))]
+                return prompt
             if code is None or r.get("entry_mode"):
                 return prompt
             if prompt["version"] != r["version"]:
@@ -554,6 +683,9 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                 for token,(label,_) in self.choices(r).items():
                     add(label,"select_project",token)
                 if code:
+                    prompt["text"] = ("⚠️ อาจซ้ำกับสลิปเดิม โปรดตรวจสอบ\n" if prompt.get("duplicate_candidate") else "") + (
+                        "เลือกโครงการสำหรับสลิปนี้\nหมายเหตุ: " + str(r["ocr_fields"].get("note") or "ไม่ระบุ")[:240])
+                    add("✏️ แก้หมายเหตุ","manual_note")
                     add("➕ สร้างโครงการใหม่","new_project")
                     add("เปลี่ยนกิจการ","back")
                 add("❌ ยกเลิก","cancel")
@@ -567,7 +699,8 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                     dict(label=label, callback_data=wiring.encode_callback(
                         transaction_id, r["version"], action))
                     for label, action in (("🏗 เปลี่ยนโครงการ", "manual_project"),
-                                          ("🏷 เปลี่ยนหมวด", "manual_category"))]
+                                          ("🏷 เปลี่ยนหมวด", "manual_category"),
+                                          ("✏️ แก้หมายเหตุ", "manual_note"))]
                 if r["new_project"]:
                     prompt["text"] += "\nเมื่อยืนยันจะสร้างโครงการนี้ในสมุดของกิจการด้วย"
                 for button in prompt["buttons"]:
@@ -583,7 +716,7 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                             (transaction_id, r["tenant_id"]))]
                         if usage and all(usage):
                             from decimal import Decimal
-                            prompt["text"] += f"\nOCR {sum(m['calls'] for m in usage)} ครั้ง"
+                            prompt["text"] += f"\nเรียก OCR {sum(m['calls'] for m in usage)} ครั้ง"
                             prices = [m.get("estimated_thb") for m in usage]
                             prompt["text"] += (f" · ประมาณ {sum(map(Decimal,prices))} บาท" if all(prices)
                                                else " · ยังไม่ได้ระบุราคาต่อครั้ง")

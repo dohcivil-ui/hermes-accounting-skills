@@ -17,7 +17,7 @@ from decimal import Decimal, InvalidOperation
 CALLBACK_PREFIX = "lk"
 CALLBACK_LIMIT_BYTES = 64
 _PAYLOAD_RE = re.compile(
-    r"^lk:([0-9a-f]{32}):([0-9a-z]+):(p|np|mp|us|in|ex|ma|la|tr|co|ot|iw|ar|mc|bk|ca|cf|rt|ms)(?::([0-9a-f]{12}))?$"
+    r"^lk:([0-9a-f]{32}):([0-9a-z]+):(p|np|mp|us|in|ex|ma|la|tr|co|ot|iw|ar|mc|bk|ca|cf|rt|ms|mn)(?::([0-9a-f]{12}))?$"
 )
 
 ACTION_CODES = {
@@ -34,6 +34,7 @@ ACTION_CODES = {
     "installment": "iw",
     "advance_refund": "ar",
     "manual_category": "mc",
+    "manual_note": "mn",
     "back": "bk",
     "cancel": "ca",
     "confirm": "cf",
