@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sqlite3
 import threading
+import time
 import unicodedata
 
 ROOT = Path("/data/lekza-staging")
@@ -379,6 +380,18 @@ def serialize_writes(path):
         yield
 
 
+def publish_confirmed(publish):
+    """Retry only the reconciled dashboard export, never a ledger or summary write."""
+    try:
+        publish()
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "Retrying dashboard export after %s", type(exc).__name__)
+        # The viewer rejects a replacement stamped in the same second.
+        time.sleep(2)
+        publish()
+
+
 def controller(wiring, google, flow, fallback, projects, provider, settings, publish, jobs=None):
     books = settings["books"]
     refresh = threading.local()
@@ -419,10 +432,11 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                         finally:
                             # The exporter independently reconciles both books and
                             # marks the last good view stale if a row is missing.
-                            publish()
-                    except Exception:
+                            publish_confirmed(publish)
+                    except Exception as exc:
                         refresh.failed = transaction_id
-                        logging.getLogger(__name__).warning("Dashboard refresh failed after confirmation")
+                        logging.getLogger(__name__).warning(
+                            "Dashboard refresh failed after confirmation (%s)", type(exc).__name__)
                 return saved
 
     class Pilot(wiring.TelegramTransactionController):

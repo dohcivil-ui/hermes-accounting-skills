@@ -385,6 +385,35 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(["busy", "confirmed", "dashboard"], events)
         self.assertEqual(1, pipeline.calls)
 
+    def test_dashboard_recovery_never_repeats_confirm_or_summary(self):
+        from tests.integration.test_telegram_transaction_wiring import FakeSavePipeline
+        pipeline = FakeSavePipeline(self.flow)
+        jobs = Mock()
+        pid = routes.project_id("PILOT-01", "สนามใหม่")
+        jobs.catalog.return_value = {pid: dict(name="สนามใหม่", state="active")}
+        publish = Mock(side_effect=[RuntimeError("transient"), None])
+        with patch.object(google, "ProductionSavePipeline", return_value=pipeline):
+            self.ctrl = routes.controller(wiring, google, self.flow, Mock(), [], lambda: None,
+                dict(books=BOOKS, owner="owner"), publish, jobs=jobs)
+        tx = self.begin("Alpha | โครงการ สนามใหม่ | ค่าแรง")
+        payload = self.ctrl.render(tx, **self.actor)["buttons"][0]["callback_data"]
+        with patch.object(routes, "serialize_writes", return_value=nullcontext()), \
+                patch.object(routes.time, "sleep") as pause:
+            for _ in range(2):
+                result = self.ctrl.handle_callback(payload, **self.actor)
+                self.assertEqual("confirmed", result["prompt"]["current_state"])
+                self.assertNotIn("ยังไม่อัปเดต", result["prompt"]["text"])
+        pause.assert_called_once()
+        self.assertEqual(2, publish.call_count)
+        jobs.refresh.assert_called_once_with("PILOT-01")
+        self.assertEqual(1, pipeline.calls)
+
+    def test_dashboard_persistent_mismatch_still_raises(self):
+        publish = Mock(side_effect=ValueError("mismatch"))
+        with patch.object(routes.time, "sleep"), self.assertRaises(ValueError):
+            routes.publish_confirmed(publish)
+        self.assertEqual(2, publish.call_count)
+
     def test_conflicting_hints_and_revised_auto_selection(self):
         north, south = "อาคารใหม่ รพ ตัวอย่างเหนือ", "อาคารใหม่ รพ ตัวอย่างใต้"
         for text in ("ค่าใช้จ่ายส่วนกลาง รพ.ตัวอย่างใต้", north+"อื่น", "ส่วนกลาง รพ.ตัวอย่างใต้"):
