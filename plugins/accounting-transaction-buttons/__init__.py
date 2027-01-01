@@ -322,23 +322,38 @@ def _menu_summary(action, now):
         expected = {company}
     if {p.get("company_id") for p in projects} != expected:
         raise ValueError("Company books unavailable")
-    period = reporting.current_month_period(now)
-    report = reporting.aggregate_report("monthly", period, projects, rows)
     label = "Lekza" if _live_company() else "Staging"
-    lines = [f"{label} · {period.start:%d/%m/%Y} – {period.end:%d/%m/%Y}"]
     if action == "recent":
-        dated = [(reporting._transaction_date(r["date"]), i, r)
-                 for i, r in enumerate(rows) if r["status"].strip() == "confirmed"]
-        recent = sorted((item for item in dated if period.start <= item[0] <= period.end),
-                        key=lambda item: (item[0], item[2].get("confirmed_at", ""), item[1]),
-                        reverse=True)[:5]
-        lines.append("รายการล่าสุดเดือนนี้" if recent else "ยังไม่มีรายการที่ยืนยันเดือนนี้")
-        for day, _, row in recent:
+        # Validate all displayed periods, including older slips confirmed today.
+        history = reporting.ReportingPeriod("recent", date.min, date.max, "recent")
+        reporting.aggregate_report("recent", history, projects, rows)
+        dated = []
+        for index, row in enumerate(rows):
+            if row["status"].strip() != "confirmed":
+                continue
+            day = reporting._transaction_date(row["date"])
+            raw = str(row.get("confirmed_at") or "").strip()
+            if raw:
+                stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                if stamp.utcoffset() is None:
+                    raise ValueError("Missing confirmation timezone")
+            else:
+                # Older imports may only have a slip date.
+                stamp = datetime(day.year, day.month, day.day, tzinfo=reporting.BANGKOK)
+            dated.append((stamp, index, day, row))
+        lines = [f"{label} · รายการที่ยืนยันล่าสุด" if dated else f"{label} · ยังไม่มีรายการที่ยืนยัน"]
+        for _, _, day, row in sorted(dated, reverse=True)[:5]:
             kind = "รับ" if row["type"] == "income" else "จ่าย"
             ref = hashlib.sha256(row["transaction_id"].strip().encode()).hexdigest()[:8]
-            lines.append(f"{day:%d/%m} · {row['project']}\n{kind} {reporting._amount(row['amount']):,.2f} บาท"
-                         f" · {row.get('category') or '—'} · LK-{ref}")
-    elif action in ("income", "expense"):
+            category = reporting._category_label(row.get("category") or "—")
+            lines.append(f"วันที่สลิป {day:%d/%m/%Y} · {row['project']}\n{kind} {reporting._amount(row['amount']):,.2f} บาท"
+                         f" · {category} · LK-{ref}")
+        return reporting.chunk_telegram_text("\n\n".join(lines), limit=1900)
+
+    period = reporting.current_month_period(now)
+    report = reporting.aggregate_report("monthly", period, projects, rows)
+    lines = [f"{label} · {period.start:%d/%m/%Y} – {period.end:%d/%m/%Y}"]
+    if action in ("income", "expense"):
         label = "รายรับ" if action == "income" else "รายจ่าย"
         lines.append(f"{label}รวม {getattr(report, action):,.2f} บาท")
         for project in report.projects:
@@ -719,7 +734,21 @@ def _patch_module_locked(mod_name, *, strict):
             }:
                 await _send_confirmation_uncertain_notice(message)
         except Exception as exc:
-            # The write may already have committed. Never retry it on a UI error.
+            # A confirmed receipt is authoritative even if editing the Telegram card fails.
+            if (long_running and result and result.get("ok") is True
+                    and (result.get("prompt") or {}).get("current_state") == "confirmed"):
+                if (type(exc).__name__ == "BadRequest"
+                        and str(exc).lower().startswith("message is not modified")):
+                    return
+                _LOG.warning("Lekza saved receipt display failed (%s)", type(exc).__name__)
+                try:
+                    await message.reply_text(
+                        "บันทึกแล้ว แต่ปรับการ์ดเดิมไม่ได้ ตรวจได้ที่ “รายการล่าสุด” ไม่ต้องส่งสลิปซ้ำ",
+                        parse_mode=None,
+                    )
+                except Exception as notice_error:
+                    _LOG.warning("Lekza receipt notice unavailable (%s)", type(notice_error).__name__)
+                return
             _LOG.error("Lekza callback processing or display failed (%s)", type(exc).__name__)
             if long_running:
                 await _send_confirmation_uncertain_notice(message)

@@ -1204,11 +1204,25 @@ class TelegramTransactionWiringTests(unittest.TestCase):
         stale.edit_message_text.assert_not_awaited()
         self.assertEqual(self.pipeline.calls, 0)
 
-    def test_confirm_edit_timeout_reports_uncertainty_without_reposting(self):
+    def test_replayed_confirm_with_unchanged_receipt_is_silent(self):
+        class BadRequest(Exception):
+            pass
+
+        payload = self.callback(self.advance_to_review(), "confirm")
+        self._dispatch_review(payload)
+        replay = self._dispatch_review(payload, edit_error=BadRequest("Message is not modified: unchanged"))
+        replay.message.reply_text.assert_not_awaited()
+        other = self._dispatch_review(payload, edit_error=BadRequest("Message can't be edited"))
+        other.message.reply_text.assert_awaited_once()
+        self.assertIn("บันทึกแล้ว", other.message.reply_text.await_args.args[0])
+        self.assertEqual(self.pipeline.calls, 1)
+
+    def test_confirm_edit_timeout_reports_saved_status_without_reposting(self):
         payload = self.callback(self.advance_to_review(), "confirm")
         query = self._dispatch_review(payload, edit_error=TimeoutError())
         query.message.reply_text.assert_awaited_once()
         self.assertIn("รายการล่าสุด", query.message.reply_text.await_args.args[0])
+        self.assertIn("บันทึกแล้ว", query.message.reply_text.await_args.args[0])
         self.assertEqual(self.pipeline.calls, 1)
 
     def test_live_denial_never_delegates_and_recovery_keeps_buttons(self):
@@ -1392,6 +1406,35 @@ class TelegramTransactionWiringTests(unittest.TestCase):
             click("hist:w:2026-02-01")
             deliver.assert_called_once_with("42", now, "w:2026-02-01", "qa")
 
+    def test_recent_finds_prior_year_slip_by_confirmation_time_without_moving_totals(self):
+        from datetime import datetime, timezone
+        plugin = load_module("menu_recent", PLUGIN_PATH)
+        scripts = plugin._reporting_scripts_path()
+        query = plugin._load_runtime_module("lekza_menu_queries",
+            scripts.parents[1] / "conversational-accounting-agent/scripts/query_accounting.py")
+        projects = [dict(project_id="TSK-a", project_name="A", company_id="TSK")]
+        first = dict(project_id="TSK-a", project="A", type="expense", category="labor",
+                     transaction_id="prior", amount="123.45", status="confirmed", date="2026-12-29",
+                     confirmed_at="2027-01-01T03:00:00Z")
+        rows = [first] + [dict(first, transaction_id=str(i), date="2027-01-01",
+                               confirmed_at=f"2027-01-01T09:0{i}:00+07:00", amount=str(i))
+                          for i in range(1, 7)]
+        rows.append(dict(first, transaction_id="deleted", status="deleted", amount="987.65"))
+        now = datetime(2027, 1, 1, 4, tzinfo=timezone.utc)
+        env = dict(LEKZA_RUNTIME_ENV="production", LEKZA_LIVE_COMPANY="TSK", LEKZA_TENANT_ID="TSK")
+        with patch.dict(os.environ, env), patch.object(query, "build_reader") as reader:
+            reader.return_value.read.return_value = (projects, rows)
+            recent = "".join(plugin._menu_summary("recent", now))
+            self.assertIn("29/12/2026", recent)
+            self.assertIn("ค่าแรง", recent)
+            self.assertLess(recent.index("123.45"), recent.index("6.00"))
+            self.assertEqual(recent.count("LK-"), 5)
+            self.assertNotIn("987.65", recent)
+            self.assertIn("21.00", "".join(plugin._menu_summary("expense", now)))
+            reader.return_value.read.return_value = (projects, [first])
+            self.assertIn("123.45", "".join(plugin._menu_summary("recent", now)))
+            self.assertIn("0.00", "".join(plugin._menu_summary("expense", now)))
+
     def test_staging_menu_reads_confirmed_current_month_across_books(self):
         from datetime import datetime, timezone
         plugin = load_module("menu_summary", PLUGIN_PATH)
@@ -1404,7 +1447,7 @@ class TelegramTransactionWiringTests(unittest.TestCase):
                      transaction_id=kind, amount=value, status="confirmed", date="2026-12-01")
                 for p, kind, value in zip(projects, ["income","expense"], ["100.50","20.25"])]
         rows.extend([dict(rows[0], status="deleted", amount="999"),
-                     dict(rows[1], date="2026-11-30", amount="888")])
+                     dict(rows[1], transaction_id="older", date="2026-11-30", amount="888")])
         now = datetime(2026,11,30,18,tzinfo=timezone.utc)
         with patch.object(query, "build_reader") as reader:
             reader.return_value.read.return_value = (projects, rows)
@@ -1413,7 +1456,10 @@ class TelegramTransactionWiringTests(unittest.TestCase):
                 result = "".join(plugin._menu_summary(action, now))
                 self.assertIn(expected, result)
                 self.assertNotIn("999", result)
-                self.assertNotIn("888", result)
+                if action == "recent":
+                    self.assertIn("888.00", result)
+                else:
+                    self.assertNotIn("888", result)
             reader.return_value.read.return_value = (projects[:1], rows)
             with self.assertRaises(ValueError):
                 plugin._menu_summary("projects", now)
