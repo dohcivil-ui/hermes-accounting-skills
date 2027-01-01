@@ -94,6 +94,17 @@ class DuplicateSlipIngressTests(unittest.TestCase):
                                      source_image_path=self.image, ocr_reader=self.read_ocr)
         self.assertEqual((resumed.status, self.calls), ("ready", 1))
 
+    def test_retry_cost_and_reason_persist_without_arbitrary_text(self):
+        meter = dict(calls=2, missing=["amount","private"], unresolved=["amount"],
+                     attempts=[dict(credits="0.25",estimated=False,secret="private"),dict(credits="private")])
+        out = self.ledger.obtain(tenant_id="synthetic", message_identity="one",
+            source_image_path=self.image, ocr_reader=lambda:dict(self.read_ocr(),ocr_meter=meter))
+        self.ledger.persist_result(out)
+        saved = out.ocr_result["ocr_meter"]
+        self.assertNotIn("private", str(saved))
+        self.assertEqual(saved["missing"], ["amount"])
+        self.assertEqual(saved["attempts"], [dict(credits="0.25",estimated=False),{}])
+
     def test_meter_counts_http_calls_and_no_unconfigured_cost(self):
         from unittest.mock import patch
         bridge = load_module("lekza_ocr_meter", INGRESS_PATH.with_name("__init__.py"))

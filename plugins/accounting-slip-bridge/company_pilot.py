@@ -392,6 +392,32 @@ def publish_confirmed(publish):
         publish()
 
 
+_FIELD_LABELS = {"reference_no": "เลขอ้างอิง", "amount": "ยอดเงิน", "date": "วันที่",
+                 "payer": "ผู้โอน", "payee": "ผู้รับ", "note": "บันทึกช่วยจำ"}
+
+
+def _ocr_receipt(meter):
+    lines = [f"เรียก OCR {meter['calls']} ครั้ง"]
+    attempts = meter.get("attempts", [])
+    if len(attempts) == 2:
+        labels = ", ".join(_FIELD_LABELS[k] for k in meter["missing"])
+        lines.append(f"อ่านรอบสองเพราะรอบแรกไม่พบหรืออ่านไม่ชัด · {labels}")
+        left = ", ".join(_FIELD_LABELS[k] for k in meter["unresolved"])
+        lines.append("ยังอ่านไม่ได้ · " + left if left else "รอบสองอ่านส่วนที่ขาดได้ครบ")
+    if attempts:
+        costs = [a.get("credits") for a in attempts]
+        estimates = [a.get("estimated") for a in attempts]
+        parts = [("ประมาณ " if est else "") + value if value else "ไม่ทราบ"
+                 for value, est in zip(costs, estimates)]
+        total = ""
+        if len(costs) > 1 and all(costs):
+            total = (" รวมประมาณ " if any(estimates) else " รวม ") + str(sum(map(Decimal, costs)))
+        lines.append("เครดิต " + " + ".join(parts) + total)
+    if meter.get("estimated_thb"):
+        lines.append(f"ประมาณ {meter['estimated_thb']} บาท")
+    return "\n".join(lines)
+
+
 def controller(wiring, google, flow, fallback, projects, provider, settings, publish, jobs=None):
     books = settings["books"]
     refresh = threading.local()
@@ -649,6 +675,27 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
         def render(self, transaction_id, **actor):
             prompt = super().render(transaction_id, **actor)
             r = flow.get_transaction(transaction_id, **actor)
+            prompt = self._company_prompt(prompt, r, transaction_id)
+            if r["current_state"] == "confirmed" or r["current_state"].startswith("waiting_"):
+                try:
+                    with closing(sqlite3.connect(flow._store.path.as_uri()+"?mode=ro", uri=True)) as db:
+                        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='ocr_ingress'").fetchone():
+                            return prompt
+                        # The first card can be rendered before ingress completion. Bind by
+                        # tenant and image so a later duplicate never changes the receipt.
+                        row = db.execute("""
+                            SELECT ocr_result_json FROM ocr_ingress
+                            WHERE tenant_id=? AND content_sha256=? AND state IN ('ready','completed')
+                            AND (transaction_id IS NULL OR transaction_id=?)
+                        """, (r["tenant_id"], r.get("source_image_sha256"), transaction_id)).fetchone()
+                    meter = json.loads(row[0]).get("ocr_meter") if row else None
+                    if meter:
+                        prompt["text"] += "\n" + _ocr_receipt(meter)
+                except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, ArithmeticError):
+                    prompt["text"] += "\nยังตรวจเครดิต OCR ไม่ได้"
+            return prompt
+
+        def _company_prompt(self, prompt, r, transaction_id):
             code = r.get("company_id")
             if r["current_state"].startswith("waiting_") and on_hold(settings, r["ocr_fields"]):
                 prompt["text"] = "รอตรวจ · พบการโอนระหว่างบัญชีของกิจการหรือกิจการที่เฝ้าระวัง งดลงรายรับหรือรายจ่ายจนกว่าจะตรวจสอบ"
@@ -708,18 +755,6 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                         button["label"] = "✏️ แก้ไขกิจการและรายการ"
             if r["current_state"] == "confirmed":
                 prompt["text"] += "\nLK-" + hashlib.sha256(transaction_id.encode()).hexdigest()[:8]
-                with closing(sqlite3.connect(flow._store.path.as_uri()+"?mode=ro", uri=True)) as db:
-                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='ocr_ingress'").fetchone():
-                        usage = [json.loads(item[0]).get("ocr_meter") for item in db.execute(
-                            """SELECT ocr_result_json FROM ocr_ingress WHERE transaction_id=?
-                               AND tenant_id=? AND state='completed' AND ocr_result_json IS NOT NULL""",
-                            (transaction_id, r["tenant_id"]))]
-                        if usage and all(usage):
-                            from decimal import Decimal
-                            prompt["text"] += f"\nเรียก OCR {sum(m['calls'] for m in usage)} ครั้ง"
-                            prices = [m.get("estimated_thb") for m in usage]
-                            prompt["text"] += (f" · ประมาณ {sum(map(Decimal,prices))} บาท" if all(prices)
-                                               else " · ยังไม่ได้ระบุราคาต่อครั้ง")
                 if getattr(refresh, "failed", None) == transaction_id:
                     prompt["text"] += "\nบันทึกแล้ว แต่ Dashboard ยังไม่อัปเดต ไม่ต้องส่งซ้ำ"
             return prompt
