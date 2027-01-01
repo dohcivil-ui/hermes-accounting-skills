@@ -298,10 +298,14 @@ def _has_ambiguous_structured_date(ocr_result):
     )
 
 
+def _company_slips():
+    return _company_dates() and _private_company_runtime()
+
+
 def _normalized_party_note_text(value):
     if not isinstance(value, str):
         return ""
-    if _company_dates():
+    if _company_slips():
         value = unicodedata.normalize("NFC", value).replace("ํา", "ำ").replace("\u200b", "")
     return " ".join(value.split())
 
@@ -317,7 +321,7 @@ def _add_labeled_text_fields(parsed, ocr_result):
         "payer": ("Payer", "ผู้โอน", "ผู้จ่ายเงิน"),
         "payee": ("Payee", "ผู้รับเงิน", "ผู้รับ"),
     }
-    if _company_dates():
+    if _company_slips():
         labels["amount"] += ("จำนวนเงินรวม", "ยอดเงินโอน")
         labels["note"] = ("บันทึกช่วยจำ", "หมายเหตุ", "ข้อความถึงผู้รับ")
     texts = [ocr_result.get("raw_ocr_text"), ocr_result.get("text")]
@@ -355,7 +359,7 @@ def _add_labeled_text_fields(parsed, ocr_result):
             text = _MARKDOWN_EMPHASIS_OPEN_PATTERN.sub("", text)
             text = _MARKDOWN_EMPHASIS_CLOSE_PATTERN.sub("", text)
             lines = [line.strip() for line in text.splitlines() if line.strip()]
-            if _company_dates():
+            if _company_slips():
                 for i, line in enumerate(lines):
                     cells = [s.strip() for s in line.strip("|").split("|")]
                     if len(cells) == 2 and cells[0].rstrip(":：").casefold() in all_labels and cells[1]:
@@ -397,10 +401,14 @@ def _add_labeled_text_fields(parsed, ocr_result):
                     except ValueError:
                         values.add(None)
                         continue
+                elif field == "note":
+                    if len(value) > 240 or "|" in value or value[0] in "=+-@":
+                        values.add(None)
+                        continue
                 elif len(value) > 160 or any(c in value for c in "|:："):
                     values.add(None)
                     continue
-                if _company_dates() and field in _AKSON_PARTY_NOTE_FIELD_NAMES:
+                if _company_slips() and field in _AKSON_PARTY_NOTE_FIELD_NAMES:
                     value = _normalized_party_note_text(value)
                 values.add(value)
         if len(values) == 1 and None not in values:
@@ -474,6 +482,10 @@ def _normalize_ocr_result_for_handoff(ocr_result):
     if ambiguous and _company_dates():
         parsed.pop("date", None)
         rejected.add("date")
+    # A cached ingress record no longer has the original conflicting lines.
+    previous = normalized.get("manual_ocr_fields")
+    if isinstance(previous, list):
+        rejected.update(k for k in ("date","amount","payer","payee","note") if k in previous)
     if rejected:
         normalized["manual_ocr_fields"] = sorted(rejected)
     normalized["parsed"] = parsed
@@ -1141,7 +1153,7 @@ def register(ctx):
             ingress_outcome = None
             date_extraction_attempted = False
             ocr_reader_called = False
-            batch_fields = _private_company_runtime() and _company_dates()
+            batch_fields = _company_slips()
 
             def read_normalized_ocr():
                 nonlocal date_extraction_attempted, ocr_reader_called

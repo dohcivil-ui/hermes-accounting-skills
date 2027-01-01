@@ -588,7 +588,7 @@ async def _company_save(mod, controller, query, data, actor):
     try:
         while (event := await events.get()) is not done:
             try:
-                if event is None:
+                if event == "saving":
                     # Keep the original callback for crash recovery. Concurrent taps
                     # are acknowledged without re-entering the controller.
                     markup = mod.InlineKeyboardMarkup([[mod.InlineKeyboardButton(
@@ -756,8 +756,13 @@ def _patch_module_locked(mod_name, *, strict):
         except Exception:
             await _answer_callback(query, "ไม่สามารถดำเนินการได้")
             return
+        try:
+            controller = _controller_from_environment()
+        except Exception:
+            return await _answer_callback(query, "ยังเปิดระบบไม่ได้ กรุณาลองอีกครั้ง")
+        company_save = long_running and getattr(controller, "company_pilot", False) is True
         key = (chat_id, user_id, data.split(":")[1])
-        if long_running:
+        if company_save:
             with _PATCH_LOCK:
                 duplicate = key in _SAVING
                 _SAVING.add(key)
@@ -767,10 +772,9 @@ def _patch_module_locked(mod_name, *, strict):
         try:
             if long_running:
                 _LOG.info("Lekza confirm/retry received")
-                await _answer_callback(query, "กำลังบันทึก กรุณารอสักครู่")
-            controller = _controller_from_environment()
+                await _answer_callback(query, "กำลังบันทึก กรุณารอสักครู่" if company_save else "กำลังตรวจสอบ")
             actor = dict(platform="telegram", chat_id=chat_id, telegram_user_id=user_id)
-            if long_running and getattr(controller, "company_pilot", False) is True:
+            if company_save:
                 result = await _company_save(mod, controller, query, data, actor)
                 if result is None:  # Receipt already displayed before the dashboard refresh.
                     return
@@ -806,13 +810,21 @@ def _patch_module_locked(mod_name, *, strict):
                 except Exception as notice_error:
                     _LOG.warning("Lekza receipt notice unavailable (%s)", type(notice_error).__name__)
                 return
+            if company_save and result and (result.get("prompt") or {}).get("current_state") == "failed":
+                # The original confirm token is stale. Deliver the versioned retry separately.
+                prompt = result["prompt"]
+                try:
+                    return await message.reply_text(text=prompt["text"], reply_markup=_rows(mod, prompt),
+                                                    parse_mode=None)
+                except Exception:
+                    _LOG.warning("Could not deliver retry buttons")
             _LOG.error("Lekza callback processing or display failed (%s)", type(exc).__name__)
             if long_running:
                 await _send_confirmation_uncertain_notice(message)
             elif result is None:
                 await _answer_callback(query, "ไม่สามารถดำเนินการได้")
         finally:
-            if long_running:
+            if company_save:
                 with _PATCH_LOCK:
                     _SAVING.discard(key)
 

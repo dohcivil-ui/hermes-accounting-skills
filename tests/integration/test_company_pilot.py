@@ -372,7 +372,7 @@ class PilotTests(unittest.TestCase):
         pipeline = FakeSavePipeline(self.flow)
         events = []
         def notify(prompt):
-            events.append(prompt["current_state"] if prompt else "busy")
+            events.append("busy" if prompt == "saving" else prompt["current_state"])
         with patch.object(google, "ProductionSavePipeline", return_value=pipeline):
             self.ctrl = routes.controller(wiring, google, self.flow, Mock(), [], lambda: None,
                 dict(books=BOOKS, owner="owner"), lambda: events.append("dashboard"))
@@ -384,3 +384,22 @@ class PilotTests(unittest.TestCase):
                 self.assertEqual("confirmed", result["prompt"]["current_state"])
         self.assertEqual(["busy", "confirmed", "dashboard"], events)
         self.assertEqual(1, pipeline.calls)
+
+    def test_conflicting_hints_and_revised_auto_selection(self):
+        north, south = "อาคารใหม่ รพ ตัวอย่างเหนือ", "อาคารใหม่ รพ ตัวอย่างใต้"
+        for text in ("ค่าใช้จ่ายส่วนกลาง รพ.ตัวอย่างใต้", north+"อื่น", "ส่วนกลาง รพ.ตัวอย่างใต้"):
+            self.assertEqual((None,True), routes.project_hint(text, {north,south}))
+        jobs = Mock()
+        jobs.catalog.return_value = {routes.project_id("PILOT-01", n): dict(name=n, state="active")
+                                     for n in (north, south, routes.GENERAL)}
+        self.ctrl = routes.controller(wiring, google, self.flow, Mock(), [], lambda: None,
+            dict(books=BOOKS, owner="owner"), Mock(), jobs=jobs)
+        tx = self.begin(payer="Alpha", note="ค่าแรง รพ.ตัวอย่างเหนือ")
+        self.choose(tx, "แก้หมายเหตุ")
+        revised = self.ctrl.handle_manual_message("ค่าแรง รพ.ตัวอย่างใต้", **self.actor)
+        self.assertIn(south, revised["prompt"]["text"])
+        self.choose(tx, "เปลี่ยนโครงการ")
+        self.choose(tx, north)
+        self.choose(tx, "แก้หมายเหตุ")
+        self.ctrl.handle_manual_message("ค่าแรงงวดสอง รพ.ตัวอย่างใต้", **self.actor)
+        self.assertEqual(north, self.flow.get_transaction(tx, **self.actor)["project"])

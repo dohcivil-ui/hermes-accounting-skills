@@ -1178,7 +1178,7 @@ class TelegramTransactionWiringTests(unittest.TestCase):
         calls = []
         def save(data, feedback, **actor):
             calls.append(data)
-            feedback(None)
+            feedback("saving")
             prompt = dict(current_state="confirmed", text="saved", buttons=[])
             feedback(prompt)
             calls.append(delivered.wait(2))
@@ -1194,12 +1194,20 @@ class TelegramTransactionWiringTests(unittest.TestCase):
             self.assertIn("กำลังบันทึก", str(query.edit_message_reply_markup.await_args))
             query.message.reply_text.assert_not_awaited()
             def interrupted(data, feedback, **actor):
-                feedback(None)
+                feedback("saving")
                 raise TimeoutError
             ctrl.handle_callback = interrupted
             await dispatch(update, None)
             query.edit_message_reply_markup.assert_awaited_with(reply_markup="original")
             query.message.reply_text.assert_awaited_once()
+            def failed(data, feedback, **actor):
+                feedback("saving")
+                return dict(ok=False, prompt=dict(current_state="failed", text="retry",
+                    buttons=[dict(label="again",callback_data="lk:retry")]))
+            ctrl.handle_callback = failed
+            query.edit_message_text = AsyncMock(side_effect=TimeoutError)
+            await dispatch(update, None)
+            query.message.reply_text.assert_awaited_with(text="retry", reply_markup=[["again"]], parse_mode=None)
         with patch.dict(sys.modules, {"progress_adapter": module}), patch.dict(
                 os.environ, {"LEKZA_RUNTIME_ENV": "production"}, clear=True):
             self.assertTrue(plugin._patch_module("progress_adapter"))

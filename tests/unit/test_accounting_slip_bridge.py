@@ -51,6 +51,25 @@ class AccountingSlipBridgeTests(unittest.TestCase):
             handoff_ocr_result=handoff_ocr_result,
         )
 
+    def test_sanitized_ambiguity_survives_renormalization(self):
+        spec = importlib.util.spec_from_file_location("test_sanitize", MODULE_PATH.with_name("ocr_ingress.py"))
+        ingress = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ingress)
+        m = self.module
+        with patch.dict(os.environ, {"LEKZA_RUNTIME_ENV":"staging"}), patch.object(
+                m,"_private_company_runtime",return_value=True):
+            data = m._normalize_ocr_result_for_handoff(dict(text=(
+                "วันที่มีผล: 2026-09-01\nวันที่มีผล: 2026-09-02\nAmount: 100\nAmount: 200\n"
+                "Payee: Demo\nPayee: Test\nบันทึกช่วยจำ: ค่าแรง โครงการ: สนามใหม่")))
+            self.assertEqual(data["parsed"].get("note"), "ค่าแรง โครงการ: สนามใหม่")
+            data["parsed"]["date"] = m._AMBIGUOUS_STRUCTURED_DATE
+            clean = ingress._sanitized_ocr_result(data,"hash",None)
+            result = m._normalize_ocr_result_for_handoff(clean)
+            with patch.object(m,"_extract_fields", return_value={"amount":"100"}) as fetch:
+                m._fill_company_fields(result, "unused")
+            self.assertEqual(fetch.call_args.args[1], ["payer"])
+            self.assertNotIn("amount",result["parsed"])
+
     def test_company_batch_rejects_ambiguous_amounts(self):
         for amount in ("10,30.50", "1,00,030", "100.101", "0.00", True, "1,000.50 200", "10000000000"):
             with self.subTest(amount=amount), patch.object(

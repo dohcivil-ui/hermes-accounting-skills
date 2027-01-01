@@ -262,7 +262,13 @@ def site_hint(text, projects):
     return unique(matches), bool(matches or _HOSPITAL.search(text))
 
 
+def active_projects(catalog):
+    return {j["name"] for j in catalog.values() if j["state"] == "active"}
+
+
 def project_hint(text, projects):
+    if len(set(_SITE.findall(normalize(text)))) > 1 or (GENERAL in text and _HOSPITAL.search(text)):
+        return None, True
     marked = re.findall(r"(?:^|[|;\s])(?:โครงการ|project\b|ไซต์งาน)[ \t]*[:=]?[ \t]*([^|;\n]+)", text, re.I)
     if marked:
         names = []
@@ -281,9 +287,10 @@ def project_hint(text, projects):
     text = normalize(text)
     matches = {p for p in projects | {GENERAL}
                if len(normalize(p)) >= 4 and re.search(
-                   r"(?<![a-z0-9])" + re.escape(normalize(p)) + r"(?![a-z0-9])", text)}
+                   r"(?<![a-z0-9ก-๎])" + re.escape(normalize(p)) + r"(?![a-z0-9ก-๎])", text)}
     if matches:
-        if len(set(_SITE.findall(text))) > 1:
+        alias, hinted = site_hint(text, projects)
+        if hinted and not any(_HOSPITAL.search(p) for p in matches) and alias not in matches:
             return None, True
         return unique(matches), True
     return site_hint(text, projects)
@@ -333,7 +340,7 @@ def suggest(books, fields, caption, history, *, catalog=None):
             result["category"] = category
     projects = {r["project"] for r in history if r["company_id"] == company}
     if catalog is not None:
-        projects = {j["name"] for j in catalog.values() if j["state"] == "active"}
+        projects = active_projects(catalog)
     project, hinted = project_hint(caption + "\n" + note, projects)
     if hinted and not project:
         result["project"] = None
@@ -444,6 +451,9 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                     existing = catalog.get(proposed.get("project_id"))
                     if existing and existing["state"] == "active":
                         proposed.update(project=existing["name"], new_project=0)
+                        if not project_hint(caption or "", active_projects(catalog))[1]:
+                            fields = dict(r["ocr_fields"], suggested_project_id=proposed["project_id"])
+                            proposed["ocr_fields_json"] = json.dumps(fields, ensure_ascii=False)
                     elif existing or not proposed.get("new_project"):
                         proposed.update(project=None, project_id=None, new_project=0)
                 except Exception:
@@ -456,6 +466,10 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                 return flow._view(flow.get_transaction(view["transaction_id"], **actor))
 
         def advance(self, r, actor, changes):
+            if "project_id" in changes and "ocr_fields_json" not in changes and "suggested_project_id" in r["ocr_fields"]:
+                fields = dict(r["ocr_fields"])
+                fields.pop("suggested_project_id")
+                changes["ocr_fields_json"] = json.dumps(fields, ensure_ascii=False)
             draft = {**r, **changes}
             if draft.get("entry_mode") or not draft.get("project_id"):
                 state = "waiting_project"
@@ -474,7 +488,7 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                 return {wiring._project_token("company/"+code): (book["name"], {"company_id": code})
                         for code, book in books.items()}
             code = r["company_id"]
-            available = ({p["name"] for p in jobs.catalog(code).values() if p["state"] == "active"}
+            available = (active_projects(jobs.catalog(code))
                          if jobs else {GENERAL} | {x["project"] for x in self.history(r) if x["company_id"] == code})
             return {wiring._project_token(project_id(code, p)): (p, {"project": p,
                     "project_id": project_id(code, p), "new_project": 0})
@@ -503,7 +517,7 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                     if (feedback and ident.expected_version == r["version"] and
                             (action, state) in {("confirm", "waiting_review"), ("retry", "failed")}):
                         try:
-                            feedback(None)
+                            feedback("saving")
                         except Exception:
                             logging.getLogger(__name__).warning("Busy indicator unavailable")
                 if r.get("company_id") is None or action in ("cancel","select_manual","retry","confirm"):
@@ -580,13 +594,16 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                     check(0 < len(note) <= 240 and note[0] not in "=+-@" and
                           not any(unicodedata.category(c).startswith("C") for c in note))
                     fields = dict(r["ocr_fields"], note="" if note == "ล้างหมายเหตุ" else note)
-                    changes = dict(entry_mode=None, ocr_fields_json=json.dumps(fields,ensure_ascii=False))
-                    if not r.get("project_id") and jobs:
-                        catalog = jobs.catalog(r["company_id"])
-                        active = {j["name"] for j in catalog.values() if j["state"] == "active"}
+                    changes = dict(entry_mode=None)
+                    if jobs and (not r.get("project_id") or fields.get("suggested_project_id") == r["project_id"]):
+                        active = active_projects(jobs.catalog(r["company_id"]))
                         project, _ = project_hint(fields["note"], active)
+                        fields.pop("suggested_project_id", None)
+                        changes.update(project=None, project_id=None, new_project=0)
                         if project in active:
-                            changes.update(project=project,project_id=project_id(r["company_id"],project))
+                            changes.update(project=project, project_id=project_id(r["company_id"], project))
+                            fields["suggested_project_id"] = changes["project_id"]
+                    changes["ocr_fields_json"] = json.dumps(fields, ensure_ascii=False)
                     self.advance(r, actor, changes)
                     flow.clear_manual_selection(transaction_id, **actor)
                 elif r["entry_mode"] == "new_project":
