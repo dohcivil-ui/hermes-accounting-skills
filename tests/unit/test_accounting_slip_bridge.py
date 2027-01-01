@@ -65,53 +65,101 @@ class AccountingSlipBridgeTests(unittest.TestCase):
             data["parsed"]["date"] = m._AMBIGUOUS_STRUCTURED_DATE
             clean = ingress._sanitized_ocr_result(data,"hash",None)
             result = m._normalize_ocr_result_for_handoff(clean)
-            with patch.object(m,"_extract_fields", return_value={"amount":"100"}) as fetch:
-                m._fill_company_fields(result, "unused")
-            self.assertEqual(fetch.call_args.args[1], ["payer"])
+            self.assertTrue({"amount", "payee", "date"} <= set(result["manual_ocr_fields"]))
             self.assertNotIn("amount",result["parsed"])
 
     def test_company_batch_rejects_ambiguous_amounts(self):
         for amount in ("10,30.50", "1,00,030", "100.101", "0.00", True, "1,000.50 200", "10000000000"):
-            with self.subTest(amount=amount), patch.object(
-                    self.module, "_extract_fields", return_value={"amount": amount}):
-                result = {"parsed": {}}
-                self.module._fill_company_fields(result, "unused")
-                self.assertNotIn("amount", result["parsed"])
+            self.assertIsNone(self.module._slip_value("amount", amount))
 
     def test_company_batch_reads_labeled_thai_then_only_missing_fields(self):
+        with patch.dict(os.environ, {"LEKZA_RUNTIME_ENV":"staging"}), patch.object(self.module, "_company_slips", return_value=True):
+            data = self.module._normalize_ocr_result_for_handoff(dict(text=(
+                "รหัสอ้างอิง: TEST-778899\n| จำนวนเงินรวม | 1,030.50 THB |\n"
+                "| วันที่มีผล | 5 ก.ย. 2569 |\nบันทึกช่วยจำ: ค่าแรง\nผู้โอน: Alpha\nผู้รับ: Demo")))
+        self.assertEqual(data["parsed"], dict(amount="1030.50", date="2026-09-05",
+            payer="Alpha", payee="Demo", note="ค่าแรง", reference_no="TEST-778899"))
+
+    slip = dict(amount="1,030.50", date="05/09/2569", payer="Alpha", payee="Demo",
+                note="ค่าแรงช่างไฟ รพ.ตัวอย่างเหนือ", reference_no="TEST-778899")
+
+    def _company_event(self, first, second=None, duplicate=False):
         from unittest.mock import Mock
-        note = "ค่าแรงช่างไฟ รพ.ตัวอย่างเหนือ"
-        base = "รหัสอ้างอิง: TEST-778899\n| จำนวนเงินรวม | 1,030.50 THB |\n| วันที่มีผล | 5 ก.ย. 2569 |\nบันทึกช่วยจำ: "+note
-        for text, keys in [(base+"\nผู้โอน: Alpha\nผู้รับ: Demo",set()),
-                           (base,{"payer","payee"}),("รหัสอ้างอิง: TEST-778899",{"amount","date","payer","payee","note"})]:
-            with self.subTest(keys=keys), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)/"staging"
-                img = root/"uploads"/"synthetic.jpg"
-                img.parent.mkdir(parents=True)
-                img.write_bytes(b"dummy")
-                event = types.SimpleNamespace(source=types.SimpleNamespace(platform="telegram",chat_id="1001",user_id="2001"),
-                     media_urls=[str(img)],media_types=["image/jpeg"],message_id="batch")
-                gateway = types.SimpleNamespace(adapters={"telegram":types.SimpleNamespace(_bot=types.SimpleNamespace(id="3001"))})
-                handoff = Mock(return_value={"transaction":{"transaction_id":"demo"}})
-                buttons = self._buttons_with_ingress(handoff)
-                def request(url, **kw):
-                    if url.endswith("/upload"):
-                        return Mock(status_code=200,json=lambda:dict(text=text))
-                    return Mock(status_code=200,json=lambda:dict(success=True,data=dict(
-                        amount="1,030.50",date="05/09/2569",payer="Alpha",payee="Demo",note=note)))
-                with patch.dict(os.environ,self._staging_environment(root),clear=True), \
-                        patch.dict("sys.modules",{"lekza_accounting_transaction_buttons":buttons}), \
-                        patch.object(self.module,"_private_company_runtime",return_value=True), \
-                        patch.object(self.module,"_materialize_media",return_value=str(img)), \
-                        patch.object(self.module,"_diagnostic"),patch.object(self.module.requests,"post",side_effect=request) as post:
-                    self._image_hook()(event,gateway=gateway)
-                self.assertEqual(post.call_count,1+bool(keys))
-                if keys:
-                    self.assertEqual({k["key"] for k in json.loads(post.call_args.kwargs["data"]["customFields"])},keys)
-                out = handoff.call_args.kwargs["ocr_result"]
-                self.assertEqual(out["ocr_meter"]["calls"],post.call_count)
-                self.assertEqual(out["parsed"],dict(amount="1030.50",date="2026-09-05",payer="Alpha",
-                    payee="Demo",note=note,reference_no="TEST-778899"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "staging"
+            img = root / "uploads/synthetic.jpg"
+            img.parent.mkdir(parents=True)
+            img.write_bytes(b"dummy")
+            event = types.SimpleNamespace(source=types.SimpleNamespace(platform="telegram", chat_id="1001", user_id="2001"),
+                media_urls=[str(img)], media_types=["image/jpeg"], message_id="batch")
+            gateway = types.SimpleNamespace(adapters={"telegram":types.SimpleNamespace(_bot=types.SimpleNamespace(id="3001"))})
+            handoff = Mock(return_value={"transaction":{"transaction_id":"demo"}})
+            buttons = self._buttons_with_ingress(handoff)
+            if duplicate:
+                buttons.find_ocr_duplicate_candidates = lambda x: (
+                    [{"transaction_id":"prior", "reasons":["exact_reference"]}]
+                    if x.ocr_result["parsed"].get("reference_no") else [])
+            replies = [Mock(status_code=201, json=lambda:dict(success=True, data=first, creditCost=0.25)),
+                       Mock(status_code=200, json=lambda:dict(success=True, data=second, usage={"credits_micros":250000}))
+                       if second is not None else TimeoutError()]
+            with patch.dict(os.environ,self._staging_environment(root),clear=True), \
+                    patch.dict("sys.modules",{"lekza_accounting_transaction_buttons":buttons}), \
+                    patch.object(self.module,"_private_company_runtime",return_value=True), \
+                    patch.object(self.module,"_materialize_media",return_value=str(img)), \
+                    patch.object(self.module,"_diagnostic"), patch.object(self.module,"_private_notice"), \
+                    patch.object(self.module.requests,"post",side_effect=replies) as post:
+                self._image_hook()(event,gateway=gateway)
+            self.assertTrue(all(c.args[0].endswith("/key-extract") for c in post.call_args_list))
+            keys = [{k["key"] for k in json.loads(c.kwargs["data"]["customFields"])} for c in post.call_args_list]
+            self.assertEqual(keys[0], set(self.slip))
+            if duplicate:
+                handoff.assert_not_called()
+                return keys
+            handoff.assert_called_once()
+            return keys, handoff.call_args.kwargs["ocr_result"]
+
+    def test_single_pass_all_six(self):
+        keys, result = self._company_event(dict(self.slip, amount="1,030.50 THB"))
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(result["parsed"], dict(self.slip, amount="1030.50", date="2026-09-05"))
+        self.assertEqual(result["ocr_meter"]["attempts"], [{"estimated":False, "credits":"0.25"}])
+
+    def test_empty_optional_note_does_not_cost_a_retry(self):
+        keys, result = self._company_event(dict(self.slip, note=""))
+        self.assertEqual(len(keys), 1)
+        self.assertNotIn("note", result["parsed"])
+
+    def test_missing_note_is_different_from_no_note(self):
+        keys, result = self._company_event(dict(self.slip, note=None), self.slip)
+        self.assertEqual(keys[1], {"note"})
+        self.assertEqual(result["parsed"]["note"], self.slip["note"])
+
+    def test_only_missing_and_no_overwrite(self):
+        keys, result = self._company_event(dict(self.slip, payer=None, date="bad"),
+                                           dict(self.slip, amount="2"))
+        self.assertEqual(keys, [set(self.slip), {"payer","date"}])
+        self.assertEqual(result["parsed"]["amount"], "1030.50")
+        self.assertEqual(result["ocr_meter"]["calls"], 2)
+        self.assertEqual(result["ocr_meter"]["unresolved"], [])
+        self.assertEqual(set(result["ocr_meter"]["missing"]), keys[1])
+        self.assertEqual(result["ocr_meter"]["attempts"][1]["credits"], "0.25")
+
+    def test_timeout_no_third_call_or_guessed_amount(self):
+        keys, result = self._company_event(dict(self.slip, amount="10,01"))
+        self.assertEqual(len(keys), 2)
+        self.assertNotIn("amount", result["parsed"])
+        self.assertEqual(result["ocr_meter"]["unresolved"], ["amount"])
+        self.assertEqual(result["ocr_meter"]["attempts"][1], {})
+
+    def test_exact_duplicate_after_either_pass(self):
+        self.assertEqual(len(self._company_event(dict(self.slip, amount=None), duplicate=True)), 1)
+        self.assertEqual(self._company_event(dict(self.slip, reference_no=None), self.slip, duplicate=True),
+                         [set(self.slip), {"reference_no"}])
+
+    def test_credit_estimate_distinguished_from_zero(self):
+        self.assertEqual(self.module._credit({"creditCost":0}), ("0",False))
+        self.assertEqual(self.module._credit({"usage":{"pages_processed":2}}), ("0.50",True))
+        self.assertEqual(self.module._credit({"creditCost":"NaN"}), ("0.25",True))
 
     def test_missing_api_key_returns_error_without_network(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(
@@ -1570,7 +1618,8 @@ class AccountingSlipBridgeTests(unittest.TestCase):
                 patch.object(self.module, "_authorize_runtime_actor"), \
                 patch.object(self.module, "_materialize_media", return_value="sample.jpg"), \
                 patch.object(self.module, "_add_extracted_party_note"), \
-                patch.object(self.module, "call_akson_ocr", return_value={
+                patch.object(self.module, "_company_ocr", return_value={
+                    "ocr_meter":{"attempts":[{}], "missing":[], "calls":1},
                     "akson_called": True, "parsed": {"date": "2026-11-01", "amount": "10.00"}}), \
                 patch.object(self.module.os, "makedirs", side_effect=OSError("log unavailable")):
             self.assertEqual(asyncio.run(run()), {"action": "skip"})

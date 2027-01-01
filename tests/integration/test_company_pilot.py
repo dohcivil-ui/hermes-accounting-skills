@@ -138,6 +138,41 @@ class PilotTests(unittest.TestCase):
         with self.assertRaises(flow.DuplicateReferenceError):
             self.begin('Beta | โครงการ อื่น | ค่าแรง', ref='slip-0')
 
+    def test_ocr_receipt_credits_and_reason(self):
+        m = dict(calls=2, attempts=[dict(credits="0.25"),dict(credits="0.25")],
+                 missing=["note","amount"], unresolved=["amount"])
+        text = routes._ocr_receipt(m)
+        for value in ("2 ครั้ง","บันทึกช่วยจำ","ยังอ่านไม่ได้ · ยอดเงิน","รวม 0.50"):
+            self.assertIn(value, text)
+        m["attempts"][0]["estimated"] = True
+        self.assertIn("รวมประมาณ", routes._ocr_receipt(m))
+        m["attempts"][1] = {}
+        self.assertIn("ไม่ทราบ", routes._ocr_receipt(m))
+        self.assertNotIn("รวม", routes._ocr_receipt(m))
+        self.assertIn("1 ครั้ง", routes._ocr_receipt(dict(calls=1)))
+
+    def test_ocr_on_first_card_and_receipt_excludes_duplicate_scans(self):
+        import sqlite3
+        from contextlib import closing
+        tx = self.begin(payer="Alpha", payee="Test Vendor", note="ค่าแรง โครงการ งานตัวอย่าง")
+        row = self.flow.get_transaction(tx, **self.actor)
+        meter = dict(calls=2, attempts=[dict(credits="0.25"), dict(credits="0.25")],
+                     missing=["date"], unresolved=[])
+        with closing(sqlite3.connect(self.flow._store.path)) as db:
+            db.execute("CREATE TABLE ocr_ingress(tenant_id,content_sha256,state,transaction_id,ocr_result_json)")
+            db.execute("INSERT INTO ocr_ingress VALUES('staging','a','ready',NULL,?)", (json.dumps(dict(ocr_meter=meter)),))
+            db.execute("INSERT INTO ocr_ingress VALUES('staging','b','completed',?,?)",
+                       (tx, json.dumps(dict(ocr_meter=dict(calls=1)))))
+            db.commit()
+            for state in ("waiting_review", "confirmed"):
+                with patch.object(self.flow, "get_transaction", return_value=dict(row, source_image_sha256="a", current_state=state)):
+                    text = self.ctrl.render(tx, **self.actor)["text"]
+                    self.assertIn("เรียก OCR 2 ครั้ง", text)
+                    self.assertIn("รวม 0.50", text)
+                    self.assertIn("รอบสองอ่านส่วนที่ขาดได้ครบ", text)
+                db.execute("UPDATE ocr_ingress SET state='completed',transaction_id=?", (tx,))
+                db.commit()
+
     def test_receipt_after_confirmation_is_scoped_and_exact(self):
         with patch.dict(BOOKS["PILOT-01"], bank_names=["ALPHAENGIN"]):
             tx = self.begin(payer="Alpha Engin", payee="Test Vendor", amount="12345.60",

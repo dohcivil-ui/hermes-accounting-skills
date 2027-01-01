@@ -12,6 +12,7 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 from pathlib import Path
+import re
 import sqlite3
 import unicodedata
 import uuid
@@ -123,6 +124,19 @@ def _sanitized_ocr_result(result, content_sha256, perceptual_hash):
         rate = meter.get("estimated_thb")
         usage["ocr_meter"] = dict(calls=meter["calls"], estimated_thb=rate if isinstance(rate,str)
                                   and len(rate)<=15 and rate.replace(".", "", 1).isdecimal() else None)
+        attempts = meter.get("attempts")
+        if isinstance(attempts, list) and len(attempts) == meter["calls"] <= 2:
+            clean = usage["ocr_meter"]
+            clean["attempts"] = []
+            for item in attempts:
+                value = item.get("credits") if isinstance(item, dict) else None
+                if isinstance(value, str) and re.fullmatch(r"[0-9]{1,6}(?:[.][0-9]{1,6})?", value):
+                    clean["attempts"].append(dict(credits=value, estimated=item.get("estimated") is True))
+                else:
+                    clean["attempts"].append({})
+            for name in ("missing", "unresolved"):
+                fields = meter.get(name)
+                clean[name] = [k for k in OCR_FIELDS if isinstance(fields, list) and k in fields]
     return {
         **usage,
         **({"manual_ocr_fields": blocked} if blocked else {}),

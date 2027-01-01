@@ -89,6 +89,16 @@ dates. OCR metrics count attempted upload and extraction HTTP calls for a
 successful ingress. Optional LEKZA_OCR_UPLOAD_THB and LEKZA_OCR_EXTRACT_THB
 rates produce an estimate only. Unconfigured pricing stays unknown.
 
+Company slips request the bank reference, amount, transfer date, payer,
+payee and memo together using AksonOCR-2.0. After the reference check,
+one further request can fill missing or invalid fields. An explicit empty
+memo is optional. Recheck duplicate references after enrichment. Recovery
+uses the saved result without a fresh call. Only the field names, credit
+values, estimate flags and remaining gaps accompany the existing meter.
+Receipts prefer creditCost, then usage credits. Without either, successful
+jobs show an estimate at 0.25 credits per page (one page assumed for images).
+Timeout charges stay unknown. Old receipts have no retroactive breakdown.
+
 ## Runtime layout
 
 ```text
@@ -102,7 +112,7 @@ rates produce an estimate only. Unconfigured pricing stays unknown.
 Telegram image
   -> accounting-slip-bridge pre_gateway_dispatch hook
   -> durable tenant/message and tenant/SHA-256 ingress claim
-  -> AksonOCR /api/v2/upload
+  -> AksonOCR /api/v1/key-extract for company slips, /api/v2/upload for legacy flows
   -> exact reference guard and perceptual duplicate-candidate check
   -> durable TransactionFlow state created from the existing OCR result
   -> Hermes rewrite with parsed fields and confidence
