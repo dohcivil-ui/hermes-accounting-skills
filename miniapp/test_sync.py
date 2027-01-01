@@ -42,6 +42,17 @@ class ExportTests(unittest.TestCase):
                 self.assertNotIn("created_at", result)
                 self.assertNotIn("private", json.dumps(result))
 
+    def test_recent_five_keep_latest_confirmation_without_exposing_times(self):
+        stamps = ["07:00:00+07:00", "00:03:00Z", "00:02:00Z", "00:04:00Z",
+                  "00:05:00Z", "00:05:00Z"]
+        source = [dict(self.row, transaction_id=str(i), amount=str(i+1),
+                       confirmed_at="2027-01-01T"+stamp) for i, stamp in enumerate(stamps)]
+        expected = {str(i): self.ids["private-identifier"][:-1] + ((i+1)*100,) for i in range(6)}
+        rows = summarize(self.projects, source, expected, Reporting)["rows"]
+        self.assertEqual([r["amount"] for r in rows[:5]], [600, 500, 400, 200, 300])
+        self.assertEqual(sum(r["amount"] for r in rows), 2100)
+        self.assertNotIn("T00:", json.dumps(rows))
+
     def test_scoped_read(self):
         result = summarize(self.projects, [self.row, dict(self.row, status='deleted')], self.ids, Reporting)
         self.assertNotIn('private', json.dumps(result))

@@ -22,12 +22,12 @@ def guard(value):
         raise ValueError("staging export rejected")
 
 
-def _recorded_date(value):
+def _confirmation_time(value):
     """Export only the Bangkok day, never infer it from the slip or sync time."""
     try:
         stamp = datetime.fromisoformat(str(value or "").strip().replace("Z", "+00:00"))
         if stamp.utcoffset() is not None:
-            return stamp.astimezone(ZoneInfo("Asia/Bangkok")).date().isoformat()
+            return stamp.astimezone(ZoneInfo("Asia/Bangkok"))
     except (ValueError, OverflowError):
         pass
     return None
@@ -41,6 +41,7 @@ def summarize(projects, transactions, owned, reporting, *, live=False, company="
     parent = {p["project_id"]: p["company_id"] for p in projects}
     guard(len(names) == len(projects) and all(k.startswith(v + "-") for k,v in parent.items()))
     rows = []
+    order = {}
     seen = set()
     for t in transactions:
         status = str(t["status"]).strip()
@@ -56,12 +57,17 @@ def summarize(projects, transactions, owned, reporting, *, live=False, company="
         guard(0 < cents <= 999999999999 and cents % 1 == 0 and t["type"] in ("income", "expense"))
         guard(owned.get(identity) == (parent[code], code, t["date"], t["type"], t["category"], int(cents)))
         short_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
+        stamp = _confirmation_time(t.get("confirmed_at"))
+        if stamp:
+            order[short_id] = (stamp, len(rows))
         rows.append(dict(id=short_id, ref="LK-" + short_id[:8], project=code,
                          date=reporting._transaction_date(t["date"]).isoformat(),
-                         recordedDate=_recorded_date(t.get("confirmed_at")),
+                         recordedDate=stamp.date().isoformat() if stamp else None,
                          amount=int(cents), category=t["category"] or "-", type=t["type"],
                          confirmed=True, note="", payer="-", payee="-"))
     guard(seen == set(owned))
+    # Stable day sorting in the viewer preserves this order for same-day ties.
+    rows.sort(key=lambda row: order.get(row["id"], ()), reverse=True)
     return dict(scope="live-v1" if live else "pilot-v1", stamp=int(time.time()), rows=rows, names=names,
                 companies=companies, parent=parent)
 

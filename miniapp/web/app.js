@@ -42,8 +42,8 @@ const sample=()=>{
   })
   return rows
 }
-let mode='demo',page='home',period='today',filter='all',project='',days=0,query='',current,source=[],asof=''
-let basis='date', chosenMonth=''
+let mode='demo',page='home',period='today',filter='all',project='',query='',current,source=[],asof=''
+let basis='date', chosenMonth='', chartDaysOverride=0
 const dateLabels={date:'วันที่รายการ',recordedDate:'วันที่บันทึก'}
 const periods={today:'วันนี้',week:'7 วันล่าสุด',month:'เดือนนี้',previous:'เดือนก่อน',custom:'เลือกเดือนและปี',all:'ยอดสะสมทั้งหมด'}
 const selected=items=>Ledger.range(items,period,now(),basis,chosenMonth)
@@ -206,6 +206,7 @@ function dateControls(list,subset){
 }
 function dashboard(summaryOnly=false){
   const list=getRows(), subset=selected(list), total=Ledger.totals(subset)
+  const undated=period==='all'&&basis==='recordedDate'?list.filter(r=>r.confirmed&&!r.recordedDate).length:0
   const pending=list.filter(r=>!r.confirmed).length
   return `${dateControls(list,subset)}
    <div class="cards">${['income','expense','net'].map(k=>`<article class="${k}"><div class="tile">${icon(k)}</div><div><span>${labels[k]}</span><b class="${fmt(total[k]).length>9?'long':''}">฿${fmt(total[k])}</b></div></article>`).join('')}</div>
@@ -213,8 +214,9 @@ function dashboard(summaryOnly=false){
    ${summaryOnly?categoryReport(subset):live?richMenu():''}
    ${live?breakdown(subset):''}
    ${summaryOnly?'<div class="panel"><h2>รายการในช่วงนี้</h2>'+table(subset)+'</div>':`
-   <div class="panel chart"><div class="row"><h2>แนวโน้มรายรับ - รายจ่าย</h2><select id="days" aria-label="ระยะเวลากราฟ">${options({0:'ตามช่วงที่เลือก',7:'7 วันล่าสุด',14:'14 วันล่าสุด',30:'30 วันล่าสุด'},String(days))}</select></div>
-   <div class="legend"><span>รายรับ</span><span>รายจ่าย</span></div><div id="plot"></div></div>
+   <div class="panel chart"><div class="row"><h2>แนวโน้มรายรับ - รายจ่าย</h2><select id="days" aria-label="ระยะเวลากราฟ">${options({0:'ตามช่วงที่เลือก',7:'7 วันล่าสุด',14:'14 วันล่าสุด',30:'30 วันล่าสุด'},String(chartDaysOverride))}</select></div>
+   <div class="legend"><span>รายรับ</span><span>รายจ่าย</span></div><div id="plot"></div>
+   ${undated?`<small>กราฟไม่แสดง ${undated} รายการที่ไม่ทราบวันที่บันทึก แต่ยอดสะสมรวมไว้แล้ว</small>`:''}</div>
    ${pending?button('pending',icon('pending')+' รอตรวจสอบ '+pending+' รายการ <span>ตรวจรายการ '+icon('arrow')+'</span>','banner'):''}
    <div class="panel"><div class="row"><div><h2>รายการล่าสุด</h2><small>ทุกช่วงเวลา · ${dateLabels[basis]}</small></div>${button('allRows','ดูทั้งหมด '+icon('arrow'),'link')}</div>${table(list.slice(0,5))}</div>`}`
 }
@@ -234,12 +236,13 @@ function plot(){
   if(!$('#plot'))return
   const el=$('#plot'), w=el.clientWidth,h=w<550?156:191
   const end=now(), list=getRows()
-  const monthly=!days&&period==='all'
-  const [start,last]=days?[Ledger.days(end,1-days),end]:Ledger.bounds(period,end,chosenMonth)
+  const monthly=!chartDaysOverride&&period==='all'
+  const [start,last]=chartDaysOverride?[Ledger.days(end,1-chartDaysOverride),end]:Ledger.bounds(period,end,chosenMonth)
   const groups=new Map()
-  for(const r of list){
+  const series=chartDaysOverride?list.filter(r=>r[basis]>=start&&r[basis]<=last):selected(list)
+  for(const r of series){
     const date=r[basis]
-    if(!date||!r.confirmed||start&&(date<start||date>last))continue
+    if(!date||!r.confirmed)continue
     const key=monthly?date.slice(0,7)+'-01':date
     if(!groups.has(key))groups.set(key,[])
     groups.get(key).push(r)
@@ -409,8 +412,8 @@ document.addEventListener('click',e=>{
   if(Object.hasOwn(sections,k))go(k)
   if(k==='add'&&!locked())review({date:now(),type:'expense',project,confirmed:false})
   if(k==='back'){current=null;$('nav').hidden=false;render();window.scrollTo(0,0)}
-  if(k==='basis'&&Object.hasOwn(dateLabels,v)){basis=v;days=0;render()}
-  if(k==='allRows'){period='all';days=0;go('list')}
+  if(k==='basis'&&Object.hasOwn(dateLabels,v)){basis=v;chartDaysOverride=0;render()}
+  if(k==='allRows'){period='all';chartDaysOverride=0;go('list')}
   if(k==='filter'){filter=v;render()}
   if(k==='view')review(rows[Number(v)])
   if(k==='expand')modal(slip(current.original||current))
@@ -430,7 +433,7 @@ document.addEventListener('click',e=>{
     }else sendJob(op,id)
   }
   if(live&&k==='draftJob')sendJob(...parts)
-  if(k==='project'){if(dlg.open)dlg.close();project=v;if(live){company=owners[v];period='all';days=0}go(live?'list':'home')}
+  if(k==='project'){if(dlg.open)dlg.close();project=v;if(live){company=owners[v];period='all';chartDaysOverride=0}go(live?'list':'home')}
   if(k==='mode'&&!live)dataset(v)
   if(k==='print')window.print()
   if(k==='refresh'&&live)connect()
@@ -446,15 +449,15 @@ document.addEventListener('change',async e=>{
   if(el.id==='period'){
     period=el.value
     if(period==='custom'&&!chosenMonth)chosenMonth=now().slice(0,7)
-    days=0
+    chartDaysOverride=0
     render()
   }
   if(el.id==='month'||el.id==='year'){
     chosenMonth=$('#year').value+'-'+$('#month').value
-    days=0
+    chartDaysOverride=0
     render()
   }
-  if(el.id==='days'){days=Number(el.value);plot()}
+  if(el.id==='days'){chartDaysOverride=Number(el.value);plot()}
   if(el.id==='actor')localStorage.setItem('lekza.actor',el.value.trim()||'ผู้ทดลอง')
   if(el.id==='import'&&el.files.length){
     try{
