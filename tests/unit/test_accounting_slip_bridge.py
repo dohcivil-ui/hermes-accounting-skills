@@ -106,7 +106,7 @@ class AccountingSlipBridgeTests(unittest.TestCase):
                     patch.dict("sys.modules",{"lekza_accounting_transaction_buttons":buttons}), \
                     patch.object(self.module,"_private_company_runtime",return_value=True), \
                     patch.object(self.module,"_materialize_media",return_value=str(img)), \
-                    patch.object(self.module,"_diagnostic"), patch.object(self.module,"_private_notice"), \
+                    patch.object(self.module,"_diagnostic"), patch.object(self.module,"_private_notice") as notice, \
                     patch.object(self.module.requests,"post",side_effect=replies) as post:
                 self._image_hook()(event,gateway=gateway)
             self.assertTrue(all(c.args[0].endswith("/key-extract") for c in post.call_args_list))
@@ -114,6 +114,13 @@ class AccountingSlipBridgeTests(unittest.TestCase):
             self.assertEqual(keys[0], set(self.slip))
             if duplicate:
                 handoff.assert_not_called()
+                notice.assert_called_once()
+                text = notice.call_args.args[-1]
+                self.assertIn("พบสลิปเดิม", text)
+                self.assertIn("เครดิต 0.25", text)
+                if len(keys) == 2:
+                    self.assertIn("เลขอ้างอิง", text)
+                    self.assertIn("รวม 0.50", text)
                 return keys
             handoff.assert_called_once()
             return keys, handoff.call_args.kwargs["ocr_result"]
@@ -133,6 +140,29 @@ class AccountingSlipBridgeTests(unittest.TestCase):
         keys, result = self._company_event(dict(self.slip, note=None), self.slip)
         self.assertEqual(keys[1], {"note"})
         self.assertEqual(result["parsed"]["note"], self.slip["note"])
+
+    def test_no_memo_after_retry_is_resolved(self):
+        keys, result = self._company_event(dict(self.slip, note=None), {"note": ""})
+        self.assertEqual(keys[1], {"note"})
+        self.assertEqual(result["ocr_meter"]["unresolved"], [])
+        self.assertNotIn("note", result["parsed"])
+        self.assertNotIn("ไม่มีหรืออ่านไม่ชัด", self.module._SLIP_INSTRUCTIONS)
+        self.assertNotIn("ไม่มีหรืออ่านไม่ชัด", self.module._SLIP_FIELDS["note"]["description"])
+
+    def test_reference_spacing_and_integer(self):
+        for raw, expected in [("QA 001 234", "QA001234"), (123456789, "123456789")]:
+            keys, result = self._company_event(dict(self.slip, reference_no=raw))
+            self.assertEqual(len(keys), 1)
+            self.assertEqual(result["parsed"]["reference_no"], expected)
+        for raw in (True, -123, 123.4, "N/A", "???", "null"):
+            self.assertIsNone(self.module._slip_value("reference_no", raw))
+
+    def test_replay_does_not_repeat_credit_receipt(self):
+        with patch.object(self.module, "_private_company_runtime", return_value=True), patch.object(
+                self.module, "_private_notice") as notice:
+            self.module._duplicate_ingress_response(types.SimpleNamespace(
+                status="duplicate", ocr_result={"ocr_meter":{"calls":1}}), None, None)
+        self.assertNotIn("OCR", notice.call_args.args[-1])
 
     def test_only_missing_and_no_overwrite(self):
         keys, result = self._company_event(dict(self.slip, payer=None, date="bad"),
