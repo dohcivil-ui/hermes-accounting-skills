@@ -51,6 +51,14 @@ class AccountingSlipBridgeTests(unittest.TestCase):
             handoff_ocr_result=handoff_ocr_result,
         )
 
+    def test_company_batch_rejects_ambiguous_amounts(self):
+        for amount in ("10,30.50", "1,00,030", "100.101", "0.00", True, "1,000.50 200", "10000000000"):
+            with self.subTest(amount=amount), patch.object(
+                    self.module, "_extract_fields", return_value={"amount": amount}):
+                result = {"parsed": {}}
+                self.module._fill_company_fields(result, "unused")
+                self.assertNotIn("amount", result["parsed"])
+
     def test_company_batch_reads_labeled_thai_then_only_missing_fields(self):
         from unittest.mock import Mock
         note = "ค่าแรงช่างไฟ รพ.ตัวอย่างเหนือ"
@@ -71,7 +79,7 @@ class AccountingSlipBridgeTests(unittest.TestCase):
                     if url.endswith("/upload"):
                         return Mock(status_code=200,json=lambda:dict(text=text))
                     return Mock(status_code=200,json=lambda:dict(success=True,data=dict(
-                        amount="1030.50",date="05/09/2569",payer="Alpha",payee="Demo",note=note)))
+                        amount="1,030.50",date="05/09/2569",payer="Alpha",payee="Demo",note=note)))
                 with patch.dict(os.environ,self._staging_environment(root),clear=True), \
                         patch.dict("sys.modules",{"lekza_accounting_transaction_buttons":buttons}), \
                         patch.object(self.module,"_private_company_runtime",return_value=True), \

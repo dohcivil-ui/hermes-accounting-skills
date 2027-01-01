@@ -803,9 +803,12 @@ def _fill_company_fields(result, image_path):
         if key == "date":
             value = _pilot_slip_date(value)
         elif key == "amount":
-            if isinstance(value, bool) or not re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,2})?", str(value)):
+            # Akson can preserve thousands separators even in numeric fields.
+            value = str(value).strip()
+            if not re.fullmatch(r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]{1,2})?", value):
                 continue
-            if Decimal(str(value)) <= 0:
+            value = value.replace(",", "")
+            if len(value.partition(".")[0]) > 10 or Decimal(value) <= 0:
                 continue
         if value:
             parsed[key] = value
