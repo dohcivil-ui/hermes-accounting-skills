@@ -28,6 +28,20 @@ class ExportTests(unittest.TestCase):
                         amount='1.00', type='expense', category='materials', payer='private-payer',
                         payee='private-payee', slip_url='private-link', note='private-note')
 
+    def test_recording_day_is_confirmation_in_bangkok_only(self):
+        for value, day in (("2026-12-31T16:59:59Z", "2026-12-31"),
+                           ("2026-12-31T17:00:00.111111+00:00", "2027-01-01"),
+                           ("2027-01-01T00:00:00+07:00", "2027-01-01"),
+                           ("2027-01-01T00:00:00", None), ("invalid", None), ("", None)):
+            with self.subTest(value=value):
+                row = dict(self.row, confirmed_at=value, created_at="2026-12-17T00:00:00Z")
+                result = summarize(self.projects, [row], self.ids, Reporting)["rows"][0]
+                self.assertEqual(result["recordedDate"], day)
+                self.assertEqual(result["date"], self.row["date"])
+                self.assertNotIn("confirmed_at", result)
+                self.assertNotIn("created_at", result)
+                self.assertNotIn("private", json.dumps(result))
+
     def test_scoped_read(self):
         result = summarize(self.projects, [self.row, dict(self.row, status='deleted')], self.ids, Reporting)
         self.assertNotIn('private', json.dumps(result))

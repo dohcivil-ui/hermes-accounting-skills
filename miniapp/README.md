@@ -22,6 +22,23 @@ snapshot time and amounts until a newer verified snapshot replaces them.
 If Telegram resumes an earlier window, close the Mini App before reopening.
 The Worker tests use Node.js 24 with the built-in SQLite module.
 
+## Date filters
+
+Dashboard, list and on-screen reports share the selected basis and range.
+The default uses the transaction date. The optional recording day comes
+from the time zone aware Sheets confirmed_at value converted to Asia/Bangkok.
+The exporter adds only recordedDate (YYYY-MM-DD or null) to each verified row.
+There is no ledger migration. Publish a fresh signed snapshot with the new
+exporter when deploying the viewer. Older snapshots and entries missing a
+usable confirmation timestamp remain visible by slip date and in all-time
+totals. The viewer warns about them when filtering by recording day.
+
+Today, trailing seven days and month to date include today in Bangkok.
+Previous month and a selected Thai month/year cover the full calendar month.
+All-time totals count every confirmed transaction once. Recent entries and
+project lifetime details retain all dates. The separate print summary and
+scheduled accounting reports keep their original scope.
+
 ## Staging project controls
 
 Select a project in Dashboard to see its entire history alongside period

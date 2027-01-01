@@ -22,18 +22,18 @@ const icon=k=>`<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="c
 const logo=`<svg aria-hidden="true" class="mark" viewBox="0 0 44 48"><path fill="currentColor" d="M3 13 13 8v27h29l-8 10H3zM17 6 27 1v19l-10 6z"/><path fill="#70a9ff" d="m17 31 14-9 11 6-3 3z"/></svg>`
 const fmt=n=>(n/100).toLocaleString('en-US',{minimumFractionDigits:n%100?2:0,maximumFractionDigits:2})
 const dateTH=(s,year=true)=>new Date(s).toLocaleDateString('th-TH',{day:'numeric',month:'short',year:year?'numeric':undefined,timeZone:'Asia/Bangkok'})
-const now=()=>qa&&source.length?source.map(r=>r.date).sort().at(-1):Ledger.today()
+const now=()=>qa&&source.length?source.flatMap(r=>[r.date,r.recordedDate]).filter(Boolean).sort().at(-1):Ledger.today()
 const cats=['ค่าวัสดุ','ค่าแรง','ค่าน้ำมัน','ค่าขนส่ง','ค่าจ้างเหมา','รับเงินงวด','อื่น ๆ']
 const live=!!document.querySelector('meta[name="lekza-api"]')
 const names=live?{}:{'PILOT-01':'โครงการทดลอง 01','PILOT-02':'โครงการทดลอง 02'}
-const labels={company:'กิจการ',income:'รายรับ',expense:'รายจ่าย',net:'คงเหลือสุทธิ',date:'วันที่',amount:'จำนวนเงิน',type:'ประเภท',ref:'เลขอ้างอิง',project:'โครงการ',category:'หมวด',payer:'ผู้จ่าย',payee:'ผู้รับ',note:'หมายเหตุ',confirmed:'สถานะ'}
+const labels={company:'กิจการ',income:'รายรับ',expense:'รายจ่าย',net:'คงเหลือสุทธิ',date:'วันที่รายการ',amount:'จำนวนเงิน',type:'ประเภท',ref:'เลขอ้างอิง',project:'โครงการ',category:'หมวด',payer:'ผู้จ่าย',payee:'ผู้รับ',note:'หมายเหตุ',confirmed:'สถานะ'}
 const status=b=>b?'ยืนยันแล้ว':'รอยืนยัน'
 const sample=()=>{
   const rows=[]
   const add=(day,i,e,cat,project,pending=false)=>{
     const id='DEMO-'+String(rows.length+1).padStart(3,'0')
     rows.push({id,ref:id,date:Ledger.days(now(),-day),amount:(i||e)*100,type:i?'income':'expense',category:cats[cat],
-      project:'PILOT-0'+project,confirmed:!pending,payer:i?'ลูกค้าตัวอย่าง':'ฝ่ายจัดซื้อ',payee:i?'ฝ่ายการเงิน':['ร้านวัสดุตัวอย่าง','ทีมงานตัวอย่าง','สถานีตัวอย่าง','ขนส่งตัวอย่าง','ผู้รับเหมาทดลอง'][cat],note:'ตัวอย่างสำหรับทดสอบ'})
+      project:'PILOT-0'+project,recordedDate:pending?null:Ledger.days(now(),-day),confirmed:!pending,payer:i?'ลูกค้าตัวอย่าง':'ฝ่ายจัดซื้อ',payee:i?'ฝ่ายการเงิน':['ร้านวัสดุตัวอย่าง','ทีมงานตัวอย่าง','สถานีตัวอย่าง','ขนส่งตัวอย่าง','ผู้รับเหมาทดลอง'][cat],note:'ตัวอย่างสำหรับทดสอบ'})
   }
   add(0,0,12500,0,1,true);add(0,125000,0,5,2);add(0,0,18500,3,1)
   add(0,0,9750,2,2);add(0,233200,0,5,1);add(0,0,193200,4,1)
@@ -42,7 +42,11 @@ const sample=()=>{
   })
   return rows
 }
-let mode='demo',page='home',period='today',filter='all',project='',days=7,query='',current,source=[],asof=''
+let mode='demo',page='home',period='today',filter='all',project='',days=0,query='',current,source=[],asof=''
+let basis='date', chosenMonth=''
+const dateLabels={date:'วันที่รายการ',recordedDate:'วันที่บันทึก'}
+const periods={today:'วันนี้',week:'7 วันล่าสุด',month:'เดือนนี้',previous:'เดือนก่อน',custom:'เลือกเดือนและปี',all:'ยอดสะสมทั้งหมด'}
+const selected=items=>Ledger.range(items,period,now(),basis,chosenMonth)
 const production=false
 if(live&&production)period='month'
 const viewerCopy=production
@@ -65,7 +69,7 @@ let company='',companies={},owners={},jobs={},showArchive=false
 const projectNames=()=>live ? Object.fromEntries(Object.entries(names).filter(([id])=>!company||owners[id]===company)
   .map(([id,n])=>[id,company?n:companies[owners[id]]+' · '+n])) :
   {...names,...Object.fromEntries(rows.map(r=>[r.project,r.label||names[r.project]||r.project]))}
-const getRows=()=>rows.filter(r=>(!company||owners[r.project]===company)&&(!project||r.project===project)).sort((a,b)=>b.date.localeCompare(a.date))
+const getRows=()=>rows.filter(r=>(!company||owners[r.project]===company)&&(!project||r.project===project)).sort((a,b)=>(b[basis]||'').localeCompare(a[basis]||''))
 const button=(action,body,cls='',attr='')=>`<button type="button" class="${cls}" data-action="${esc(action)}" ${attr}>${body}</button>`
 const options=(obj,val)=>Object.entries(obj).map(([k,v])=>`<option value="${esc(k)}" ${k===val?'selected':''}>${esc(v)}</option>`).join('')
 const sections=live?{home:'ภาพรวม',list:'รายการ',grid:'เมนู',report:'รายงาน',setting:'ตั้งค่า'}:
@@ -176,20 +180,43 @@ function sendJob(op,id){
     app.close()
   }catch(err){$('#jobHint').textContent=err.message}
 }
+function dateControls(list,subset){
+  const end=now(), [first,last]=Ledger.bounds(period,end,chosenMonth)
+  const span=!first?'ทุกวันที่มีข้อมูล':first===last?dateTH(first):dateTH(first)+' – '+dateTH(last)
+  const unknown=basis==='recordedDate'?list.filter(r=>r.confirmed&&!r.recordedDate).length:0
+  let custom=''
+  if(period==='custom'){
+    const year=Number(end.slice(0,4)), years=new Set([year,year-1,Number(chosenMonth.slice(0,4))])
+    for(const row of list)for(const day of [row.date,row.recordedDate])if(day)years.add(Number(day.slice(0,4)))
+    const months=Array.from({length:12},(_,i)=>String(i+1).padStart(2,'0'))
+    const monthName=new Intl.DateTimeFormat('th-TH',{month:'long',timeZone:'Asia/Bangkok'})
+    custom=`<div class="monthPicker"><select id="month" aria-label="เดือน">${months.map(m=>
+      `<option value="${m}" ${chosenMonth.endsWith('-'+m)?'selected':''}>${monthName.format(new Date('2000-'+m+'-01'))}</option>`).join('')}</select>
+      <select id="year" aria-label="ปี พ.ศ.">${[...years].sort((a,b)=>b-a).map(y=>
+        `<option value="${y}" ${chosenMonth.startsWith(y+'-')?'selected':''}>พ.ศ. ${y+543}</option>`).join('')}</select></div>`
+  }
+  return `<section class="dates" aria-label="กรองตามวันที่">
+    <div class="switch" role="group" aria-label="ใช้วันที่">${Object.entries(dateLabels).map(([k,v])=>
+      button('basis:'+k,v,k===basis?'active':'',`aria-pressed="${k===basis}"`)).join('')}</div>
+    <select id="period" aria-label="ช่วงเวลา">${options(periods,period)}</select>${custom}
+    <small aria-live="polite">${span} · ยืนยันแล้ว ${subset.filter(r=>r.confirmed).length} รายการ</small>
+    ${basis==='recordedDate'?'<small>ใช้วันที่ยืนยันตามเวลาไทย · บัญชียังลงตามวันที่รายการ</small>':''}
+    ${unknown?`<small class="missingDate" role="alert">ไม่ทราบวันที่บันทึก ${unknown} รายการ · ${first?'ไม่รวมในช่วงนี้ ดูได้ที่ยอดสะสมทั้งหมด':'รวมในยอดสะสมแล้ว'}</small>`:''}
+    </section>`
+}
 function dashboard(summaryOnly=false){
-  const list=getRows(), subset=Ledger.range(list,period,now()), total=Ledger.totals(subset)
+  const list=getRows(), subset=selected(list), total=Ledger.totals(subset)
   const pending=list.filter(r=>!r.confirmed).length
-  return `<div class="toolbar"><div class="switch">${Object.entries({today:'วันนี้',week:'7 วัน',month:'เดือน'}).map(([k,v])=>button('period:'+k,v,k===period?'active':'')).join('')}</div>
-   <small>${icon('check')} ยืนยันแล้ว ${total.count} รายการ</small></div>
+  return `${dateControls(list,subset)}
    <div class="cards">${['income','expense','net'].map(k=>`<article class="${k}"><div class="tile">${icon(k)}</div><div><span>${labels[k]}</span><b class="${fmt(total[k]).length>9?'long':''}">฿${fmt(total[k])}</b></div></article>`).join('')}</div>
    ${live?`<div class="cashResult">รับหักจ่ายในช่วงนี้ ${outcome(total.net,total.income)}</div>`:''}
    ${summaryOnly?categoryReport(subset):live?richMenu():''}
    ${live?breakdown(subset):''}
    ${summaryOnly?'<div class="panel"><h2>รายการในช่วงนี้</h2>'+table(subset)+'</div>':`
-   <div class="panel chart"><div class="row"><h2>แนวโน้มรายรับ - รายจ่าย</h2><select id="days" aria-label="ระยะเวลากราฟ">${options({7:'7 วันล่าสุด',14:'14 วันล่าสุด',30:'30 วันล่าสุด'},String(days))}</select></div>
+   <div class="panel chart"><div class="row"><h2>แนวโน้มรายรับ - รายจ่าย</h2><select id="days" aria-label="ระยะเวลากราฟ">${options({0:'ตามช่วงที่เลือก',7:'7 วันล่าสุด',14:'14 วันล่าสุด',30:'30 วันล่าสุด'},String(days))}</select></div>
    <div class="legend"><span>รายรับ</span><span>รายจ่าย</span></div><div id="plot"></div></div>
    ${pending?button('pending',icon('pending')+' รอตรวจสอบ '+pending+' รายการ <span>ตรวจรายการ '+icon('arrow')+'</span>','banner'):''}
-   <div class="panel"><div class="row"><h2>รายการล่าสุด</h2>${button('list','ดูทั้งหมด '+icon('arrow'),'link')}</div>${table(list.slice(0,5))}</div>`}`
+   <div class="panel"><div class="row"><div><h2>รายการล่าสุด</h2><small>ทุกช่วงเวลา · ${dateLabels[basis]}</small></div>${button('allRows','ดูทั้งหมด '+icon('arrow'),'link')}</div>${table(list.slice(0,5))}</div>`}`
 }
 function categoryReport(subset){
   const categories=new Map()
@@ -206,35 +233,56 @@ function categoryReport(subset){
 function plot(){
   if(!$('#plot'))return
   const el=$('#plot'), w=el.clientWidth,h=w<550?156:191
-  const dates=Array.from({length:days},(_,i)=>Ledger.days(now(),i-days+1))
-  const list=getRows(),points=dates.map(d=>Ledger.totals(list.filter(r=>r.date===d)))
+  const end=now(), list=getRows()
+  const monthly=!days&&period==='all'
+  const [start,last]=days?[Ledger.days(end,1-days),end]:Ledger.bounds(period,end,chosenMonth)
+  const groups=new Map()
+  for(const r of list){
+    const date=r[basis]
+    if(!date||!r.confirmed||start&&(date<start||date>last))continue
+    const key=monthly?date.slice(0,7)+'-01':date
+    if(!groups.has(key))groups.set(key,[])
+    groups.get(key).push(r)
+  }
+  const dates=monthly?[...groups.keys()].sort():[]
+  if(!monthly){
+    for(let d=start;d<=last;d=Ledger.days(d,1))dates.push(d)
+  }
+  const n=dates.length
+  if(!n){el.textContent='ไม่มีรายการที่ระบุวันที่ได้';return}
+  const points=dates.map(d=>Ledger.totals(groups.get(d)||[]))
+  const label=d=>monthly?d.slice(5,7)+'/'+String(Number(d.slice(0,4))+543).slice(-2):Number(d.slice(-2))
+  const fullLabel=d=>monthly?new Date(d).toLocaleDateString('th-TH',{month:'short',year:'numeric',timeZone:'Asia/Bangkok'}):dateTH(d)
   const high=Math.max(400,...points.flatMap(p=>[p.income,p.expense]))
   const step=10**Math.floor(Math.log10(high/4))
   const max=Math.ceil(high/4/step)*4*step
   const tick=n=>n>=1e8?+(n/1e8).toFixed(2)+'M':n>=1e5?+(n/1e5).toFixed(2)+'k':fmt(n)
-  const x=i=>54+(w-74)*i/(days-1), y=n=>12+(h-42)*(1-n/max)
+  const x=i=>n===1?w/2:54+(w-80)*i/(n-1), y=n=>12+(h-42)*(1-n/max)
   const paths=['income','expense'].map((k,j)=>{
     const color=j?'#ea6685':'#0aaf82'
     const line=points.map((p,i)=>`${x(i)},${y(p[k])}`).join(' ')
-    return `<defs><linearGradient id="g${k}" x2="0" y2="1"><stop stop-color="${color}" stop-opacity=".20"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs><polygon fill="url(#g${k})" points="${x(0)},${y(0)} ${line} ${x(days-1)},${y(0)}"/><polyline fill="none" stroke="${color}" stroke-width="2.7" stroke-linejoin="round" points="${line}"/>${points.map((p,i)=>`<circle cx="${x(i)}" cy="${y(p[k])}" r="${days>14?2:4}" stroke="${color}" stroke-width="2" fill="white"><title>${dateTH(dates[i])} ${labels[k]} ฿${fmt(p[k])}</title></circle>`).join('')}`
+    return `<defs><linearGradient id="g${k}" x2="0" y2="1"><stop stop-color="${color}" stop-opacity=".20"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs><polygon fill="url(#g${k})" points="${x(0)},${y(0)} ${line} ${x(n-1)},${y(0)}"/><polyline fill="none" stroke="${color}" stroke-width="2.7" stroke-linejoin="round" points="${line}"/>${points.map((p,i)=>`<circle cx="${x(i)}" cy="${y(p[k])}" r="${n>14?2:4}" stroke="${color}" stroke-width="2" fill="white"><title>${fullLabel(dates[i])} ${labels[k]} ฿${fmt(p[k])}</title></circle>`).join('')}`
   }).join('')
-  el.innerHTML=`<svg role="img" aria-label="ยอดยืนยันรายวัน ${days} วัน" width="100%" height="${h}">${[0,1,2,3,4].map(i=>`<path d="M54 ${y(i*max/4)}H${w-16}" stroke="#dce5f3" stroke-dasharray="4 4"/><text x="46" y="${y(i*max/4)+4}" text-anchor="end">${tick(i*max/4)}</text>`).join('')}${paths}${dates.map((d,i)=>i%Math.ceil(days/(w<510?7:15))&&i!==days-1?'':`<text x="${x(i)}" y="${h-6}" text-anchor="middle">${Number(d.slice(-2))}</text>`).join('')}</svg>`
+  el.innerHTML=`<svg role="img" aria-label="ยอดยืนยันตาม${dateLabels[basis]} ${monthly?'รายเดือนที่มีรายการ':n+' วัน'}" width="100%" height="${h}">${[0,1,2,3,4].map(i=>`<path d="M54 ${y(i*max/4)}H${w-16}" stroke="#dce5f3" stroke-dasharray="4 4"/><text x="46" y="${y(i*max/4)+4}" text-anchor="end">${tick(i*max/4)}</text>`).join('')}${paths}${dates.map((d,i)=>i%Math.ceil(n/(monthly?4:w<510?7:15))?'':`<text x="${x(i)}" y="${h-6}" text-anchor="middle">${label(d)}</text>`).join('')}</svg>`
 }
 function table(data){
   const projects=projectNames()
   const projectName=id=>projects[id]||id
   if(!data.length)return `<div class="empty">${icon('list')} ไม่พบรายการ</div>`
-  return `<div class="table"><div class="record th"><span>วันที่</span><span>จำนวนเงิน</span><span>โครงการ</span><span>หมวด</span><span>สถานะ</span></div>
-    ${data.map(r=>button('view:'+rows.indexOf(r),`<span>${dateTH(r.date,false)}</span><b class="${r.type}">${r.type==='income'?'+':'−'}${fmt(r.amount)}</b><span title="${esc(projectName(r.project))}">${esc(projectName(r.project))}</span><span>${esc(r.category)}</span><span><em class="${r.confirmed?'done':''}">${status(r.confirmed)}</em></span>`,'record')).join('')}</div>`
+  const key=page==='pending'?'date':basis
+  return `<div class="table"><div class="record th"><span>${dateLabels[key]}</span><span>จำนวนเงิน</span><span>โครงการ</span><span>หมวด</span><span>สถานะ</span></div>
+    ${data.map(r=>button('view:'+rows.indexOf(r),`<span>${r[key]?dateTH(r[key]):'ไม่ทราบ'}</span><b class="${r.type}">${r.type==='income'?'+':'−'}${fmt(r.amount)}</b><span title="${esc(projectName(r.project))}">${esc(projectName(r.project))}</span><span>${esc(r.category)}</span><span><em class="${r.confirmed?'done':''}">${status(r.confirmed)}</em></span>`,'record')).join('')}</div>`
 }
 function results(){
   const projects=projectNames()
   const projectName=id=>projects[id]||id
-  return table(getRows().filter(r=>(page!=='pending'||!r.confirmed)&&(filter==='all'||r.type===filter||filter===(r.confirmed?'confirmed':'pending'))&&
-    [r.id,r.date,r.ref,r.category,r.project,projectName(r.project),r.payer,r.payee,r.note,fmt(r.amount),r.amount/100].join(' ').toLowerCase().includes(query.trim().toLowerCase())))
+  const list=getRows()
+  return table((page==='pending'?list:selected(list)).filter(r=>(page!=='pending'||!r.confirmed)&&(filter==='all'||r.type===filter||filter===(r.confirmed?'confirmed':'pending'))&&
+    [r.id,r.date,r.recordedDate,r.ref,r.category,r.project,projectName(r.project),r.payer,r.payee,r.note,fmt(r.amount),r.amount/100].join(' ').toLowerCase().includes(query.trim().toLowerCase())))
 }
 function listing(){
-  return `<label class="search">${icon('search')}<input id="search" type="search" placeholder="ค้นหารายการ" aria-label="ค้นหารายการ" value="${esc(query)}"></label>
+  const list=getRows()
+  return `${page==='pending'?'':dateControls(list,selected(list))}<label class="search">${icon('search')}<input id="search" type="search" placeholder="ค้นหารายการ" aria-label="ค้นหารายการ" value="${esc(query)}"></label>
     <div class="filters">${Object.entries({all:'ทั้งหมด',...page==='pending'?{}:{pending:'รอยืนยัน',confirmed:'ยืนยันแล้ว'},income:'รายรับ',expense:'รายจ่าย'}).map(([k,v])=>button('filter:'+k,v,filter===k?'active':'')).join('')}</div>
     <div class="panel" id="results">${results()}</div>`
 }
@@ -307,6 +355,7 @@ function review(r){
     <label>ประเภท<select name="type">${options({expense:'รายจ่าย',income:'รายรับ'},r.type)}</select></label>
     ${field('amount','inputmode="decimal" placeholder="0.00"',r.amount?(r.amount/100).toFixed(2):'')}
     ${field('date','type="date"')+field('ref')}
+    ${r.confirmed?`<label class="wide">วันที่บันทึก (เวลาไทย)<strong>${r.recordedDate?dateTH(r.recordedDate):'ไม่ทราบ'}</strong></label>`:''}
     ${field('payer')+field('payee')}
     <label class="wide">โครงการ<select name="project" required>${options({'':'เลือกโครงการ',...projects},r.project||suggested||'')}</select></label>
     ${field('category','list="cats" placeholder="เลือกหรือพิมพ์หมวด"')+field('note')}<datalist id="cats">${suggestions.map(c=>`<option value="${esc(c)}"></option>`).join('')}</datalist>
@@ -360,7 +409,8 @@ document.addEventListener('click',e=>{
   if(Object.hasOwn(sections,k))go(k)
   if(k==='add'&&!locked())review({date:now(),type:'expense',project,confirmed:false})
   if(k==='back'){current=null;$('nav').hidden=false;render();window.scrollTo(0,0)}
-  if(k==='period'){period=v;render()}
+  if(k==='basis'&&Object.hasOwn(dateLabels,v)){basis=v;days=0;render()}
+  if(k==='allRows'){period='all';days=0;go('list')}
   if(k==='filter'){filter=v;render()}
   if(k==='view')review(rows[Number(v)])
   if(k==='expand')modal(slip(current.original||current))
@@ -380,7 +430,7 @@ document.addEventListener('click',e=>{
     }else sendJob(op,id)
   }
   if(live&&k==='draftJob')sendJob(...parts)
-  if(k==='project'){if(dlg.open)dlg.close();project=v;if(live)company=owners[v];go(live?'list':'home')}
+  if(k==='project'){if(dlg.open)dlg.close();project=v;if(live){company=owners[v];period='all';days=0}go(live?'list':'home')}
   if(k==='mode'&&!live)dataset(v)
   if(k==='print')window.print()
   if(k==='refresh'&&live)connect()
@@ -393,6 +443,17 @@ document.addEventListener('change',async e=>{
   const el=e.target
   if(el.id==='company'){company=el.value;project='';render()}
   if(el.id==='project'){project=el.value;render()}
+  if(el.id==='period'){
+    period=el.value
+    if(period==='custom'&&!chosenMonth)chosenMonth=now().slice(0,7)
+    days=0
+    render()
+  }
+  if(el.id==='month'||el.id==='year'){
+    chosenMonth=$('#year').value+'-'+$('#month').value
+    days=0
+    render()
+  }
   if(el.id==='days'){days=Number(el.value);plot()}
   if(el.id==='actor')localStorage.setItem('lekza.actor',el.value.trim()||'ผู้ทดลอง')
   if(el.id==='import'&&el.files.length){

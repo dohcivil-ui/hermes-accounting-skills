@@ -185,6 +185,60 @@ test('six shortcuts use the authenticated snapshot without posting to chat',asyn
  assert.equal(requests,1)
 })
 
+test('date filters agree across totals, graph, project, report and list without writes',async()=>{
+ const events={},main={},plot={clientWidth:340},dialog={}
+ const nodes={main,dialog,aside:{},nav:{},'#plot':plot,'meta[name="lekza-api"]':{}}
+ const document={body:{classList:{add(){},remove(){}}},addEventListener(k,f){events[k]=f},querySelector:s=>nodes[s]}
+ const window={addEventListener(){},scrollTo(){},Telegram:{WebApp:{initData:'synthetic',ready(){}}}}
+ const row={date:'2026-12-19',recordedDate:'2027-01-01',confirmed:true,project:'a',category:'labor',amount:32125,type:'expense'}
+ const rows=[row,{...row,recordedDate:null,amount:8100},{...row,project:'b',amount:1200}]
+ const snapshot={stamp:1,names:{a:'Site A',b:'Site B'},companies:{x:'Alpha',y:'Beta'},parent:{a:'x',b:'y'},rows}
+ const original=JSON.stringify(snapshot)
+ let reads=0
+ const ctx={window,document,location:{search:''},URLSearchParams,fetch:async path=>{
+   assert.equal(path,'/api/pilot');reads++
+   return {ok:true,status:200,json:async()=>snapshot}
+ }}
+ runInNewContext(['ledger','app'].map(n=>readFileSync(new URL('./web/'+n+'.js',import.meta.url),'utf8'))
+   .join("\nLedger.today=()=>'2027-01-01'\n"),ctx)
+ await new Promise(resolve=>setImmediate(resolve))
+ const click=action=>events.click({target:{closest:()=>({dataset:{action}})}})
+ const change=(id,value)=>events.change({target:nodes['#'+id]={id,value}})
+ await change('company','x')
+ click('report')
+ assert.match(main.innerHTML,/ยืนยันแล้ว 0 รายการ/)
+ click('basis:recordedDate')
+ assert.match(main.innerHTML,/ยืนยันแล้ว 1 รายการ/)
+ assert.match(main.innerHTML,/ไม่ทราบวันที่บันทึก 1 รายการ/)
+ assert.match(main.innerHTML,/ค่าแรง.+จ่าย ฿321.25/)
+ assert.match(main.innerHTML,/Site A.+จ่าย ฿321.25/)
+ assert.doesNotMatch(main.innerHTML,/view:[12]/)
+ click('home')
+ assert.match(plot.innerHTML,/รายจ่าย ฿321.25/)
+ assert.doesNotMatch(plot.innerHTML,/NaN|Infinity/)
+ click('list')
+ assert.match(main.innerHTML,/view:0/)
+ click('view:0')
+ assert.match(main.innerHTML,/วันที่บันทึก.*2570/)
+ assert.match(main.innerHTML,/value="2026-12-19"/)
+ click('back')
+ await change('period','previous')
+ assert.doesNotMatch(main.innerHTML,/view:0/)
+ click('basis:date')
+ assert.match(main.innerHTML,/ยืนยันแล้ว 2 รายการ/)
+ await change('period','custom')
+ nodes['#month']={value:'12'}
+ await change('year','2026')
+ click('report')
+ assert.match(main.innerHTML,/จ่าย ฿402.25/)
+ click('basis:recordedDate')
+ await change('period','all')
+ assert.match(main.innerHTML,/รวมในยอดสะสมแล้ว/)
+ assert.match(main.innerHTML,/จ่าย ฿402.25/)
+ assert.equal(JSON.stringify(snapshot),original)
+ assert.equal(reads,1)
+})
+
 test('QA totals use the fixture date while the normal dashboard uses the Bangkok date',async()=>{
  const scripts=['ledger','app'].map(n=>readFileSync(new URL('./web/'+n+'.js',import.meta.url),'utf8'))
  for(const qa of [true,false]){

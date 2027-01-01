@@ -1,6 +1,8 @@
 """Owner-scoped export. No secrets, personal names or slip links in output."""
 import base64
 from copy import copy
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import hashlib
 import json
 import os
@@ -18,6 +20,17 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 def guard(value):
     if not value:
         raise ValueError("staging export rejected")
+
+
+def _recorded_date(value):
+    """Export only the Bangkok day, never infer it from the slip or sync time."""
+    try:
+        stamp = datetime.fromisoformat(str(value or "").strip().replace("Z", "+00:00"))
+        if stamp.utcoffset() is not None:
+            return stamp.astimezone(ZoneInfo("Asia/Bangkok")).date().isoformat()
+    except (ValueError, OverflowError):
+        pass
+    return None
 
 
 def summarize(projects, transactions, owned, reporting, *, live=False, company="TSK"):
@@ -45,6 +58,7 @@ def summarize(projects, transactions, owned, reporting, *, live=False, company="
         short_id = hashlib.sha256(identity.encode()).hexdigest()[:16]
         rows.append(dict(id=short_id, ref="LK-" + short_id[:8], project=code,
                          date=reporting._transaction_date(t["date"]).isoformat(),
+                         recordedDate=_recorded_date(t.get("confirmed_at")),
                          amount=int(cents), category=t["category"] or "-", type=t["type"],
                          confirmed=True, note="", payer="-", payee="-"))
     guard(seen == set(owned))
