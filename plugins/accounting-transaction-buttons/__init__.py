@@ -36,6 +36,7 @@ _WATCH = globals().get("_WATCH")
 _CONTROLLER = None
 _INGRESS_LEDGER = None
 _CONTROLLER_LOCK = threading.Lock()
+_SAVING = set()
 _MODULE_CACHE = {}
 _LOG = logging.getLogger("lekza.accounting_transaction_buttons")
 _STARTUP_REBIND_TIMEOUT_SECONDS = 30.0
@@ -566,6 +567,54 @@ async def _show_prompt(mod, query, prompt):
         await edit(text=text, reply_markup=markup)
 
 
+async def _company_save(mod, controller, query, data, actor):
+    """Keep Telegram I/O off the save worker, including during dashboard sync."""
+    loop = asyncio.get_running_loop()
+    events = asyncio.Queue()
+    done = object()
+
+    def notify(event):
+        loop.call_soon_threadsafe(events.put_nowait, event)
+
+    def save():
+        try:
+            return controller.handle_callback(data, feedback=notify, **actor)
+        finally:
+            notify(done)
+
+    worker = asyncio.create_task(asyncio.to_thread(save))
+    delivered = None
+    busy = False
+    try:
+        while (event := await events.get()) is not done:
+            try:
+                if event is None:
+                    # Keep the original callback for crash recovery. Concurrent taps
+                    # are acknowledged without re-entering the controller.
+                    markup = mod.InlineKeyboardMarkup([[mod.InlineKeyboardButton(
+                        "⏳ กำลังบันทึก กรุณารอสักครู่", callback_data=data)]])
+                    busy = True
+                    await asyncio.wait_for(query.edit_message_reply_markup(reply_markup=markup), 2)
+                elif event.get("current_state") == "confirmed":
+                    await asyncio.wait_for(_show_prompt(mod, query, event), 4)
+                    delivered = event
+            except Exception as exc:
+                _LOG.warning("Telegram progress unavailable (%s)", type(exc).__name__)
+        result = await worker
+        if delivered and result.get("prompt") == delivered:
+            return None
+        if result.get("prompt"):
+            busy = False
+        return result
+    finally:
+        if busy and not delivered:
+            try:
+                await asyncio.wait_for(query.edit_message_reply_markup(
+                    reply_markup=query.message.reply_markup), 2)
+            except Exception:
+                _LOG.warning("Unable to restore Telegram buttons")
+
+
 async def _recover_prompts(adapter, message, chat, user):
     """Retry the notification only. Never call OCR, transitions or the save pipeline."""
     try:
@@ -707,18 +756,26 @@ def _patch_module_locked(mod_name, *, strict):
         except Exception:
             await _answer_callback(query, "ไม่สามารถดำเนินการได้")
             return
+        key = (chat_id, user_id, data.split(":")[1])
         if long_running:
-            _LOG.info("Lekza confirm/retry received")
-            await _answer_callback(query, "กำลังตรวจสอบ")
+            with _PATCH_LOCK:
+                duplicate = key in _SAVING
+                _SAVING.add(key)
+            if duplicate:
+                return await _answer_callback(query, "กำลังบันทึก กรุณารอสักครู่")
         result = None
         try:
-            result = await asyncio.to_thread(
-                _controller_from_environment().handle_callback,
-                data,
-                platform="telegram",
-                chat_id=chat_id,
-                telegram_user_id=user_id,
-            )
+            if long_running:
+                _LOG.info("Lekza confirm/retry received")
+                await _answer_callback(query, "กำลังบันทึก กรุณารอสักครู่")
+            controller = _controller_from_environment()
+            actor = dict(platform="telegram", chat_id=chat_id, telegram_user_id=user_id)
+            if long_running and getattr(controller, "company_pilot", False) is True:
+                result = await _company_save(mod, controller, query, data, actor)
+                if result is None:  # Receipt already displayed before the dashboard refresh.
+                    return
+            else:
+                result = await asyncio.to_thread(controller.handle_callback, data, **actor)
             if long_running:
                 _LOG.info("Lekza confirm/retry controller returned ok=%s prompt=%s",
                           bool(result.get("ok")), bool(result.get("prompt")))
@@ -754,6 +811,10 @@ def _patch_module_locked(mod_name, *, strict):
                 await _send_confirmation_uncertain_notice(message)
             elif result is None:
                 await _answer_callback(query, "ไม่สามารถดำเนินการได้")
+        finally:
+            if long_running:
+                with _PATCH_LOCK:
+                    _SAVING.discard(key)
 
     async def handle_text(self, update, context, _original=original_text):
         message = getattr(update, "message", None)

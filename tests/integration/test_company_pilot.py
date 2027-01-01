@@ -304,6 +304,58 @@ class PilotTests(unittest.TestCase):
         books['Y']['bank_names']=['EXAMPLE ENG']
         self.assertEqual({}, routes.review_proposal(books,dict(payee='EXAMPLE ENG'),'',[]))
 
+    def test_active_site_alias_and_thai_ocr_hints(self):
+        site = "อาคารใหม่ รพ ตัวอย่างเหนือ"
+        jobs = Mock()
+        jobs.catalog.return_value = {routes.project_id("PILOT-01", site): dict(name=site, state="active")}
+        self.ctrl = routes.controller(wiring, google, self.flow, Mock(), [], lambda: None,
+            dict(books=BOOKS, owner='owner'), Mock(), jobs=jobs)
+        for i, hint in enumerate(("รพ.ตัวอย่างเหนือ", "sw ต้วอย่างเหนือ", "sw ทวอย่างเหนือ", "ตัวอย่างเหนือ", "อาคารใหม่")):
+            tx = self.begin(payer="Alpha", note="ค่าแรงช่างไฟ "+hint, ref=f"ALIAS-{i}")
+            row = self.flow.get_transaction(tx, **self.actor)
+            self.assertEqual((site,"labor","waiting_review",0),
+                tuple(row[k] for k in ("project","category","current_state","new_project")))
+        for ambiguous in ("รพ ตัวอย่างเหนือ รพ ทดสอบ", "อาคารใหม่ รพ ทดสอบ"):
+            self.assertEqual((None, True), routes.project_hint(ambiguous, {site}))
+        jobs.catalog.return_value["other"] = dict(name="คลินิก รพ ตัวอย่างเหนือ",state="active")
+        for i,hint in enumerate(("รพ ตัวอย่างเหนือ", "รพ ไม่รู้จัก", "รพ ตัวอย่างเหนืออื่น")):
+            tx = self.begin(payer="Alpha", note="ค่าแรง "+hint, ref=f"UNSURE-{i}")
+            row = self.flow.get_transaction(tx, **self.actor)
+            self.assertIsNone(row["project"])
+            self.assertEqual(row["current_state"],"waiting_project")
+
+    def test_edit_unresolved_site_rechecks_active_book(self):
+        site = "อาคารใหม่ รพ ตัวอย่างเหนือ"
+        jobs = Mock()
+        jobs.catalog.return_value = {routes.project_id("PILOT-01", site): dict(name=site, state="active")}
+        self.ctrl = routes.controller(wiring, google, self.flow, Mock(), [], lambda: None,
+            dict(books=BOOKS, owner="owner"), Mock(), jobs=jobs)
+        tx = self.begin(payer="Alpha", note="ค่าแรง")
+        self.assertEqual("waiting_project", self.ctrl.render(tx, **self.actor)["current_state"])
+        self.choose(tx, "แก้หมายเหตุ")
+        self.assertTrue(self.choose(tx, "กลับโดยไม่แก้ไข")["ok"])
+        self.choose(tx, "แก้หมายเหตุ")
+        result = self.ctrl.handle_manual_message("ค่าแรง รพ.ตัวอย่างเหนือ", **self.actor)
+        self.assertEqual("waiting_review", result["prompt"]["current_state"])
+        self.assertEqual(site, self.flow.get_transaction(tx, **self.actor)["project"])
+
+    def test_note_review_is_scoped_versioned_and_keeps_amount(self):
+        tx = self.begin("Alpha | โครงการ สนามใหม่ | ค่าแรง", note="ข้อความคลาดเคลื่อน")
+        preview = self.ctrl.render(tx, **self.actor)
+        stale = preview["buttons"][0]["callback_data"]
+        self.assertIn("ข้อความคลาดเคลื่อน",preview["text"])
+        self.assertIn("พิมพ์",self.choose(tx, "แก้หมายเหตุ")["prompt"]["text"])
+        self.assertFalse(self.ctrl.handle_callback(stale, **self.actor)["ok"])
+        self.assertFalse(self.ctrl.handle_manual_message("=SUM(A1)",**self.actor)["ok"])
+        self.assertIsNone(self.ctrl.handle_manual_message("ทดสอบ",**dict(self.actor,telegram_user_id="other")))
+        result = self.ctrl.handle_manual_message("ค่าแรงช่างไฟ สนามใหม่",**self.actor)
+        self.assertIn("ค่าแรงช่างไฟ สนามใหม่", result["prompt"]["text"])
+        self.assertEqual("waiting_review",result["prompt"]["current_state"])
+        self.assertEqual("สนามใหม่", self.flow.get_transaction(tx,**self.actor)["project"])
+        self.assertIn("100.25",result["prompt"]["text"])
+        self.assertFalse(self.ctrl.handle_callback(stale, **self.actor)["ok"])
+        self.assertIsNone(self.flow.get_transaction(tx,**self.actor)["drive_file_id"])
+
     def test_named_project_and_scoped_history(self):
         h = dict(company_id='PILOT-02',project='สะพานตะวัน',transaction_type='expense',
                  category='labor',ocr_fields={'payee':'Vendor'})
@@ -314,3 +366,21 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(routes.GENERAL,row['project'])
         row=routes.review_proposal(BOOKS,dict(fields,note=''),'', [h,h])
         self.assertEqual(('สะพานตะวัน','labor'),(row['project'],row['category']))
+
+    def test_confirm_feedback_precedes_dashboard_and_replay_is_read_only(self):
+        from tests.integration.test_telegram_transaction_wiring import FakeSavePipeline
+        pipeline = FakeSavePipeline(self.flow)
+        events = []
+        def notify(prompt):
+            events.append(prompt["current_state"] if prompt else "busy")
+        with patch.object(google, "ProductionSavePipeline", return_value=pipeline):
+            self.ctrl = routes.controller(wiring, google, self.flow, Mock(), [], lambda: None,
+                dict(books=BOOKS, owner="owner"), lambda: events.append("dashboard"))
+        tx = self.begin("Alpha | โครงการ สนามใหม่ | ค่าแรง")
+        payload = self.ctrl.render(tx, **self.actor)["buttons"][0]["callback_data"]
+        with patch.object(routes, "serialize_writes", return_value=nullcontext()):
+            for _ in range(2):
+                result = self.ctrl.handle_callback(payload, feedback=notify, **self.actor)
+                self.assertEqual("confirmed", result["prompt"]["current_state"])
+        self.assertEqual(["busy", "confirmed", "dashboard"], events)
+        self.assertEqual(1, pipeline.calls)

@@ -51,6 +51,41 @@ class AccountingSlipBridgeTests(unittest.TestCase):
             handoff_ocr_result=handoff_ocr_result,
         )
 
+    def test_company_batch_reads_labeled_thai_then_only_missing_fields(self):
+        from unittest.mock import Mock
+        note = "ค่าแรงช่างไฟ รพ.ตัวอย่างเหนือ"
+        base = "รหัสอ้างอิง: TEST-778899\n| จำนวนเงินรวม | 1,030.50 THB |\n| วันที่มีผล | 5 ก.ย. 2569 |\nบันทึกช่วยจำ: "+note
+        for text, keys in [(base+"\nผู้โอน: Alpha\nผู้รับ: Demo",set()),
+                           (base,{"payer","payee"}),("รหัสอ้างอิง: TEST-778899",{"amount","date","payer","payee","note"})]:
+            with self.subTest(keys=keys), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)/"staging"
+                img = root/"uploads"/"synthetic.jpg"
+                img.parent.mkdir(parents=True)
+                img.write_bytes(b"dummy")
+                event = types.SimpleNamespace(source=types.SimpleNamespace(platform="telegram",chat_id="1001",user_id="2001"),
+                     media_urls=[str(img)],media_types=["image/jpeg"],message_id="batch")
+                gateway = types.SimpleNamespace(adapters={"telegram":types.SimpleNamespace(_bot=types.SimpleNamespace(id="3001"))})
+                handoff = Mock(return_value={"transaction":{"transaction_id":"demo"}})
+                buttons = self._buttons_with_ingress(handoff)
+                def request(url, **kw):
+                    if url.endswith("/upload"):
+                        return Mock(status_code=200,json=lambda:dict(text=text))
+                    return Mock(status_code=200,json=lambda:dict(success=True,data=dict(
+                        amount="1030.50",date="05/09/2569",payer="Alpha",payee="Demo",note=note)))
+                with patch.dict(os.environ,self._staging_environment(root),clear=True), \
+                        patch.dict("sys.modules",{"lekza_accounting_transaction_buttons":buttons}), \
+                        patch.object(self.module,"_private_company_runtime",return_value=True), \
+                        patch.object(self.module,"_materialize_media",return_value=str(img)), \
+                        patch.object(self.module,"_diagnostic"),patch.object(self.module.requests,"post",side_effect=request) as post:
+                    self._image_hook()(event,gateway=gateway)
+                self.assertEqual(post.call_count,1+bool(keys))
+                if keys:
+                    self.assertEqual({k["key"] for k in json.loads(post.call_args.kwargs["data"]["customFields"])},keys)
+                out = handoff.call_args.kwargs["ocr_result"]
+                self.assertEqual(out["ocr_meter"]["calls"],post.call_count)
+                self.assertEqual(out["parsed"],dict(amount="1030.50",date="2026-09-05",payer="Alpha",
+                    payee="Demo",note=note,reference_no="TEST-778899"))
+
     def test_missing_api_key_returns_error_without_network(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(
             self.module.requests, "post"
