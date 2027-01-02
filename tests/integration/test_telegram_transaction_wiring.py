@@ -75,6 +75,27 @@ class FakeSavePipeline:
 
 
 class TelegramTransactionWiringTests(unittest.TestCase):
+    def test_new_job_requests_keyboard_and_keeps_inline_fallback(self):
+        plugin = load_module("lekza_project_reply_plugin", PLUGIN_PATH)
+        mod = types.SimpleNamespace(InlineKeyboardButton=lambda label, **kw: label,
+                                    InlineKeyboardMarkup=lambda rows: rows)
+        query = types.SimpleNamespace(edit_message_text=AsyncMock(),
+                                     message=types.SimpleNamespace(reply_text=AsyncMock()))
+        prompt = dict(text='พิมพ์ชื่อ', ask_project_name=True, reply_key='0123456789ab',
+                      buttons=[dict(label='กลับ', callback_data='back')])
+        telegram = types.SimpleNamespace(ForceReply=lambda **kwargs: kwargs)
+        with patch.dict(sys.modules, {'telegram': telegram}):
+            asyncio.run(plugin._show_prompt(mod, query, prompt))
+            query.message.reply_text.assert_awaited_once()
+            self.assertIn('ร่าง 0123456789ab', query.message.reply_text.await_args.args[0])
+            markup = query.message.reply_text.await_args.kwargs['reply_markup']
+            self.assertEqual('ชื่อโครงการใหม่', markup['input_field_placeholder'])
+            query.message.reply_text.side_effect = RuntimeError('unavailable')
+            asyncio.run(plugin._show_prompt(mod, query, prompt))
+            self.assertEqual([['กลับ']], query.edit_message_text.await_args.kwargs['reply_markup'])
+            asyncio.run(plugin._show_prompt(mod, query, dict(prompt, ask_project_name=False)))
+            self.assertEqual(2, query.message.reply_text.await_count)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)

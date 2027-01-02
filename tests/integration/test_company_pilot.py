@@ -234,6 +234,110 @@ class PilotTests(unittest.TestCase):
         tx = self.begin()
         self.assertIn('เลือกกิจการ', self.ctrl.render(tx, **self.actor)['text'])
 
+    def test_memo_button_and_explicit_payer_memory_only_on_confirm(self):
+        from tests.integration.test_telegram_transaction_wiring import FakeSavePipeline
+        pipeline = FakeSavePipeline(self.flow)
+        jobs = Mock()
+        jobs.catalog.return_value = {routes.project_id('PILOT-01', routes.GENERAL):
+                                     dict(name=routes.GENERAL, state='active')}
+        with patch.object(google, 'ProductionSavePipeline', return_value=pipeline):
+            self.ctrl = routes.controller(wiring, google, self.flow, Mock(), [], lambda: None,
+                dict(books=BOOKS, owner='owner'), Mock(), jobs=jobs)
+        fields = dict(payer='นาย ตัวอย่าง ก***', payee='ร้านสมมติ', note='เบิกค่างานรั้ว สวนตัวอย่าง')
+        tx = self.begin(**fields)
+        first = self.choose(tx, 'Alpha')['prompt']
+        proposal = first['buttons'][0]
+        self.assertEqual('สร้างจากหมายเหตุ · งานรั้ว สวนตัวอย่าง', proposal['label'])
+        entry = self.choose(tx, 'สร้างโครงการใหม่')['prompt']
+        self.assertTrue(entry['ask_project_name'])
+        self.assertIn('ช่องข้อความ', entry['text'])
+        self.assertFalse(self.ctrl.handle_callback(proposal['callback_data'], **self.actor)['ok'])
+        for label in ('สร้างจากหมายเหตุ', 'รายจ่าย', 'ผู้รับเหมา', 'จำผู้โอน'):
+            self.assertTrue(self.choose(tx, label)['ok'])
+        row = self.flow.get_transaction(tx, **self.actor)
+        self.assertEqual(('waiting_review', 'งานรั้ว สวนตัวอย่าง', 1, 'contractor'),
+                         (row['current_state'], row['project'], row['new_project'], row['category']))
+        self.assertEqual([], self.ctrl.history(row))
+        self.assertEqual(0, pipeline.calls)
+        payload = self.ctrl.render(tx, **self.actor)['buttons'][0]['callback_data']
+        with patch.object(routes, 'serialize_writes', return_value=nullcontext()):
+            for _ in range(2):
+                result = self.ctrl.handle_callback(payload, **self.actor)
+                self.assertEqual('confirmed', result['prompt']['current_state'])
+        self.assertEqual(1, pipeline.calls)
+        self.assertFalse(self.ctrl.history(dict(row, tenant_id='elsewhere')))
+        self.assertFalse(self.ctrl.history(dict(row, telegram_user_id='elsewhere')))
+        fields['payer'] = 'นายตัวอย่าง ก***'
+        next_id = self.begin(ref='REF-101', **fields)
+        second = self.flow.get_transaction(next_id, **self.actor)
+        self.assertEqual(('PILOT-01', 'expense', 'waiting_project'),
+                         (second['company_id'], second['transaction_type'], second['current_state']))
+        self.choose(next_id, 'สร้างจากหมายเหตุ')
+        self.assertTrue(self.choose(next_id, 'ไม่จำผู้จ่าย')['ok'])
+        self.choose(next_id, 'ยกเลิก')
+        self.assertEqual({'PILOT-01'}, routes.remembered_companies(BOOKS, fields, self.ctrl.history(row)))
+
+    def test_memo_proposal_guards_and_payer_conflicts(self):
+        note = 'เบิกค่างานรั้ว สวนตัวอย่าง'
+        project = 'งานรั้ว สวนตัวอย่าง'
+        for invalid in ('ค่าแรง', 'เบิกค่างานรั้ว สวน 500 บาท', 'งานรั้ว สวน และ งานไฟ บ้าน',
+                        'งานรั้ว สวน\nโครงการ B', 'งานรั้ว สวน 123456', '=งานรั้ว สวน'):
+            self.assertIsNone(routes.memo_project(invalid, {}))
+        for state in ('closed', 'archived'):
+            self.assertIsNone(routes.memo_project(note, {'p': dict(name=project, state=state)}))
+        self.assertEqual(project, routes.memo_project(note, {'p': dict(name=project, state='active')}))
+        self.assertIsNone(routes.memo_project(note, {'p': dict(name='งานรั้ว สนนตัวอย่าง', state='active')}))
+        fields = dict(payer='นาย ทดสอบ ข***')
+        rows = [dict(company_id=c, payer_choice=c, transaction_type='expense',
+                     ocr_fields=fields, project=project, category='labor') for c in BOOKS]
+        self.assertFalse(routes.suggest(BOOKS, fields, '', rows))
+        self.assertFalse(routes.suggest(BOOKS, dict(payer='นาย ทดสอบ ค***'), '', rows[:1]))
+        self.assertFalse(routes.remembered_companies(BOOKS, fields, [dict(rows[0], payer_choice='-PILOT-01'), rows[0]]))
+        self.assertIsNone(routes.payer_key(dict(payer='Alpha'), BOOKS))
+        self.assertIsNone(routes.payer_key(dict(payer='นาย ***'), BOOKS))
+        self.assertEqual('income', routes.suggest(BOOKS, dict(fields, payee='Beta'), '', rows[:1])['transaction_type'])
+
+    def test_reply_bound_to_owner_version_and_project(self):
+        def ask(ref):
+            tx = self.begin(ref=ref)
+            self.choose(tx, 'Alpha')
+            return tx, self.choose(tx, 'สร้างโครงการใหม่')['prompt']['reply_key']
+        a, ka = ask('REF-110')
+        self.choose(a, 'กลับ')
+        b, kb = ask('REF-111')
+        for key, actor in [(ka, self.actor), (kb, dict(self.actor, telegram_user_id='other'))]:
+            self.assertFalse(self.ctrl.handle_project_reply(key, 'ชื่อเก่า', **actor)['ok'])
+        self.assertTrue(self.ctrl.handle_project_reply(kb, 'สวนจำลอง', **self.actor)['ok'])
+        self.assertFalse(self.ctrl.handle_project_reply(kb, 'เปลี่ยนชื่อ', **self.actor)['ok'])
+        self.assertEqual('สวนจำลอง', self.flow.get_transaction(b, **self.actor)['project'])
+        self.assertFalse(self.flow.get_transaction(a, **self.actor)['project'])
+
+    def test_confirm_order_and_overlapping_remember_buttons(self):
+        from tests.integration.test_telegram_transaction_wiring import FakeSavePipeline
+        pipeline = FakeSavePipeline(self.flow)
+        with patch.object(google, 'ProductionSavePipeline', return_value=pipeline):
+            self.ctrl = routes.controller(wiring, google, self.flow, Mock(), [], lambda: None,
+                dict(books=BOOKS, owner='owner'), Mock())
+        fields = dict(payer='นาย ตัวอย่าง ก***')
+        a,b,c = [self.begin('Alpha | โครงการ ถนน A | ค่าแรง', ref=f'REF-12{i}', **fields) for i in range(3)]
+        button = next(x['callback_data'] for x in self.ctrl.render(b, **self.actor)['buttons']
+                      if 'จำผู้โอน' in x['label'])
+        with patch.object(routes, 'serialize_writes', return_value=nullcontext()):
+            self.choose(c, 'จำผู้โอน')
+            self.choose(c, 'คอนเฟิร์ม')
+            self.assertTrue(self.ctrl.handle_callback(button, **self.actor)['ok'])
+            self.assertEqual('PILOT-01', self.flow.get_transaction(b, **self.actor)['payer_choice'])
+            self.choose(b, 'คอนเฟิร์ม')
+            self.choose(a, 'ไม่จำผู้จ่าย')
+            self.choose(a, 'คอนเฟิร์ม')
+        self.assertEqual(3, pipeline.calls)
+        self.assertFalse(routes.remembered_companies(BOOKS, fields, self.ctrl.history(
+            self.flow.get_transaction(a, **self.actor))))
+        closed = dict(p=dict(name='งานรั้วสวนตัวอย่าง', state='closed'))
+        proposal = routes.review_proposal(BOOKS, dict(payer='Alpha', note='โครงการ งานรั้ว สวนตัวอย่าง'),
+                                          '', [], catalog=closed)
+        self.assertFalse(proposal.get('project'))
+
     def test_manual_and_change_company(self):
         tx = self.begin()
         self.assertTrue(self.choose(tx,'Alpha')['ok'])

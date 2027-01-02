@@ -303,6 +303,80 @@ def project_hint(text, projects):
     return site_hint(text, projects)
 
 
+def memo_project(note, catalog):
+    """Offer a name, never infer a cost category or create a job from the memo."""
+    text = str(note or "").strip()
+    if (not text or GENERAL in text or len(text) > 120
+            or re.search(r"[\r\n|;/+&=:@#\\]|\d{5}|(?:\s|^)และ(?:\s|$)", text)):
+        return None
+    match = re.fullmatch(
+        r"(?:(?:เบิก|จ่าย|ชำระ)?(?:ค่าแรง|ค่าจ้างเหมา|ค่าวัสดุ|ค่า)?\s*)"
+        r"(?P<job>งาน[ก-๎]{2,24}\s+[\wก-๎ .()-]+)|"
+        r"(?:โครงการ|ไซต์งาน)\s*(?P<named>[\wก-๎ .()-]+)", text)
+    if not match:
+        return None
+    raw = re.sub(r"\s+งวด(?:ที่)?\s*\d+$", "", match["job"] or match["named"])
+    if (len(raw) < 4 or len(raw) > 60 or re.search(
+            r"โครงการ|ไซต์งาน|ชำระ|โอนเงิน|ค่าแรง|ค่าวัสดุ|มัดจำ|งวด|บาท|\sงาน[ก-๎]|\d[,.]\d", raw)
+            or not re.search(r"[ก-ฮa-zA-Z]", raw.split(maxsplit=1)[-1])):
+        return None
+    try:
+        proposed = name(raw)
+    except ValueError:
+        return None
+    return checked_project(proposed, catalog)
+
+
+def checked_project(proposed, catalog):
+    # An archived/closed job cannot be recreated by changing whitespace.
+    matches = [j for j in catalog.values() if normalize(j["name"]).replace(" ", "")
+               == normalize(proposed).replace(" ", "")]
+    if matches:
+        return matches[0]["name"] if len(matches) == 1 and matches[0]["state"] == "active" else None
+    # A spelling difference may be a different site. Let the user choose
+    # from the existing list or type a new name instead of creating a twin.
+    key = normalize(proposed)
+    for job in catalog.values():
+        other = normalize(job["name"])
+        if len(key) >= 10 and len(other) == len(key) and sum(a != b for a, b in zip(key, other)) == 1:
+            return None
+    existing, hinted = site_hint(proposed, {j["name"] for j in catalog.values()})
+    if hinted:
+        return existing if existing in active_projects(catalog) else None
+    return proposed
+
+
+def payer_key(fields, books):
+    """Only compare complete display strings, including any bank masking."""
+    text = normalize(fields.get("payer"))
+    key = re.sub(r"\s+", "", text)
+    display = re.sub(r"^(นาย|นางสาว|นาง|น\.ส\.|mr\.?|mrs\.?|ms\.?)", "", key)
+    if (len(key) > 100 or len(re.findall(r"[a-zก-ฮ]", display)) < 4
+            or not display.strip("x*.-") or key in {party_key(c) for c in books}
+            or key in {"unknown", "ไม่ระบุ", "ไม่มีข้อมูล", "ไม่ทราบ", "ไม่พบข้อมูล"}
+            or any(unicodedata.category(c).startswith("C") for c in key)):
+        return None
+    for book in books.values():
+        if party_key(text) in {party_key(n) for n in (book["name"], *book.get("aliases", []),
+                                                      *book.get("bank_names", []))}:
+            return None
+    return key
+
+
+def remembered_companies(books, fields, history):
+    key = payer_key(fields, books)
+    if not key:
+        return set()
+    decisions = {}
+    for row in history:  # newest confirmed decision per book, scoped by history()
+        code, choice = row["company_id"], row.get("payer_choice")
+        if (code in books and choice in (code, "-" + code)
+                and row["transaction_type"] == "expense"
+                and key == payer_key(row["ocr_fields"], books)):
+            decisions.setdefault(code, choice == code)
+    return {code for code, remembered in decisions.items() if remembered}
+
+
 def suggest(books, fields, caption, history, *, catalog=None):
     """Only classify from unambiguous evidence. Money/date/reference never come from hints."""
     caption = re.sub(r"\[(?:photo|image|file|media)[^\]]*\]", "", caption or "", flags=re.I).strip()
@@ -322,6 +396,10 @@ def suggest(books, fields, caption, history, *, catalog=None):
             parties.add((code, "income"))
     if len(parties) > 1 or len(mentioned) > 1:
         return {}
+    if not parties:
+        remembered = remembered_companies(books, fields, history)
+        if len(remembered) == 1 and not mentioned - remembered:
+            parties.add((next(iter(remembered)), "expense"))
     company = unique(mentioned | {c for c, _ in parties})
     if not company:
         return {}
@@ -349,6 +427,12 @@ def suggest(books, fields, caption, history, *, catalog=None):
     if catalog is not None:
         projects = active_projects(catalog)
     project, hinted = project_hint(caption + "\n" + note, projects)
+    if (catalog is not None and project and project not in projects
+            and not project_hint(caption, projects)[1]):
+        project = checked_project(project, catalog)
+    if not hinted and memo_project(note, {}):
+        # Show the explicit choice even if payee history normally picks a job.
+        hinted = True
     if hinted and not project:
         result["project"] = None
     if not hinted and len(prior) >= 2 and "ทำบุญ/บริจาค" not in categories:
@@ -472,9 +556,10 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
         def history(self, r):
             with closing(sqlite3.connect(flow._store.path.as_uri()+"?mode=ro", uri=True)) as db:
                 db.row_factory = sqlite3.Row
-                records = db.execute("""SELECT company_id,project,transaction_type,category,ocr_fields_json
+                records = db.execute("""SELECT company_id,project,transaction_type,category,ocr_fields_json,payer_choice
                     FROM transaction_state WHERE current_state='confirmed' AND company_id IS NOT NULL
-                    AND platform=? AND chat_id=? AND telegram_user_id=? AND tenant_id=?""",
+                    AND platform=? AND chat_id=? AND telegram_user_id=? AND tenant_id=?
+                    ORDER BY payer_order DESC, rowid DESC""",
                     tuple(r[k] for k in ("platform", "chat_id", "telegram_user_id", "tenant_id")))
                 return [dict(item, ocr_fields=json.loads(item["ocr_fields_json"])) for item in records]
 
@@ -531,11 +616,34 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                 return {wiring._project_token("company/"+code): (book["name"], {"company_id": code})
                         for code, book in books.items()}
             code = r["company_id"]
-            available = (active_projects(jobs.catalog(code))
-                         if jobs else {GENERAL} | {x["project"] for x in self.history(r) if x["company_id"] == code})
-            return {wiring._project_token(project_id(code, p)): (p, {"project": p,
-                    "project_id": project_id(code, p), "new_project": 0})
-                    for p in sorted(available)}
+            if jobs:
+                catalog = jobs.catalog(code)
+            else:
+                names = {GENERAL} | {x["project"] for x in self.history(r) if x["company_id"] == code}
+                catalog = {project_id(code, p): dict(name=p, state="active") for p in names}
+            available = active_projects(catalog)
+            hint = memo_project(r["ocr_fields"].get("note"), catalog)
+            choices = {}
+            if hint:
+                pid = project_id(code, hint)
+                label = ("ใช้โครงการเดิม · " if hint in available else "สร้างจากหมายเหตุ · ") + hint
+                choices[wiring._project_token("memo/" + pid)] = (label, dict(
+                    project=hint, project_id=pid, new_project=int(hint not in available),
+                    project_suggested=1, entry_mode=None))
+            if not r["entry_mode"]:
+                for p in sorted(available):
+                    pid = project_id(code, p)
+                    choices[wiring._project_token(pid)] = (p, dict(project=p, project_id=pid, new_project=0))
+            return choices
+
+        def payer_option(self, r):
+            if (r["transaction_type"] != "expense" or not payer_key(r["ocr_fields"], books)
+                    or on_hold(settings, r["ocr_fields"])):
+                return None
+            code = r["company_id"]
+            known = code in remembered_companies(books, r["ocr_fields"], self.history(r))
+            selected = r["payer_choice"] == code if r["payer_choice"] else known
+            return known, selected
 
         def date_choices(self, r):
             # Anchor choices to the draft so midnight never changes an existing button.
@@ -593,7 +701,12 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                     chosen = self.date_choices(r)[ident.value_token]
                     return self.handle_manual_input(r["transaction_id"], r["version"], chosen.isoformat(), **actor)
                 check(not r["needs_reference"] and not r["needs_amount"] and r["entry_mode"] != "date")
-                if r["entry_mode"] == "note":
+                if state == "waiting_review" and action in ("remember_payer", "forget_payer"):
+                    check(not r["entry_mode"] and r["company_id"] in books)
+                    option = self.payer_option(r)
+                    check(option is not None)
+                    changes = dict(payer_choice=("-" if action == "forget_payer" else "") + r["company_id"])
+                elif r["entry_mode"] == "note":
                     check(action == "back")
                     changes = dict(entry_mode=None)
                 elif state in ("waiting_review","waiting_project") and action == "manual_note":
@@ -603,10 +716,12 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                     changes = dict(project=None, project_id=None, new_project=0)
                 elif state == "waiting_review" and action == "manual_category":
                     changes = dict(category=None)
+                elif action == "back" and r["entry_mode"] == "new_project":
+                    changes = dict(entry_mode=None)
                 elif action == "back":
                     changes = dict(entry_mode=None, company_id="", project=None, project_id=None,
-                                   category=None, transaction_type=None, new_project=0)
-                elif state == "waiting_project" and not r["entry_mode"] and action == "select_project":
+                                   category=None, transaction_type=None, new_project=0, payer_choice=None)
+                elif state == "waiting_project" and r["entry_mode"] in (None, "new_project") and action == "select_project":
                     changes = self.choices(r)[ident.value_token][1]
                 elif state == "waiting_project" and r["company_id"] and action == "new_project":
                     changes = {"entry_mode": "new_project"}
@@ -617,11 +732,26 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                 else:
                     raise ValueError("Invalid selection")
                 self.advance(r, actor, changes)
+                if r["entry_mode"] == "new_project":
+                    flow.clear_manual_selection(r["transaction_id"], **actor)
                 return self._success(r["transaction_id"], actor)
             except wiring.CallbackPayloadError:
                 return self._error("malformed_callback")
             except Exception as exc:
                 return self._flow_error(exc)
+
+        @staticmethod
+        def reply_key(row):
+            return hashlib.sha256(f'{row["transaction_id"]}/{row["version"]}'.encode()).hexdigest()[:12]
+
+        def handle_project_reply(self, key, text, **actor):
+            matches = [row for row in flow._store.list_manual_pending(**actor)
+                       if row.get("company_id") in books and row["current_state"] == "waiting_project"
+                       and row["entry_mode"] == "new_project" and self.reply_key(row) == key]
+            if len(matches) != 1:
+                return dict(ok=False, message="คำขอชื่อนี้หมดอายุแล้ว กรุณาเปิดรายการที่ต้องการอีกครั้ง")
+            row = matches[0]
+            return self.handle_manual_input(row["transaction_id"], row["version"], text, **actor)
 
         def handle_manual_input(self, transaction_id, expected_version, text, *, pending_manual_input=None, **actor):
             try:
@@ -652,7 +782,7 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                     check(r["company_id"] in books and r["current_state"] == "waiting_project")
                     project = name(text)
                     code = project_id(r["company_id"], project)
-                    option = self.choices(r).get(wiring._project_token(code))
+                    option = self.choices(dict(r, entry_mode=None)).get(wiring._project_token(code))
                     if jobs and not option:
                         check(code not in jobs.catalog(r["company_id"]))
                     self.advance(r, actor, dict(project=option[0] if option else project, project_id=code,
@@ -688,8 +818,11 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                             WHERE tenant_id=? AND content_sha256=? AND state IN ('ready','completed')
                             AND (transaction_id IS NULL OR transaction_id=?)
                         """, (r["tenant_id"], r.get("source_image_sha256"), transaction_id)).fetchone()
-                    meter = json.loads(row[0]).get("ocr_meter") if row else None
-                    if meter:
+                    receipt = json.loads(row[0]) if row else {}
+                    meter = receipt.get("ocr_meter")
+                    if receipt.get("reused_after_cancel"):
+                        prompt["text"] += "\nใช้ผล OCR เดิมจากร่างที่ยกเลิก · ไม่เสียเครดิตเพิ่ม"
+                    elif meter:
                         prompt["text"] += "\n" + _ocr_receipt(meter)
                 except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError, ArithmeticError):
                     prompt["text"] += "\nยังตรวจเครดิต OCR ไม่ได้"
@@ -716,6 +849,15 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                 prompt["buttons"] = [dict(label="กลับโดยไม่แก้ไข", callback_data=wiring.encode_callback(
                     transaction_id,r["version"],"back"))]
                 return prompt
+            if code and r["entry_mode"] == "new_project" and r["current_state"] == "waiting_project":
+                prompt["ask_project_name"] = True
+                prompt["reply_key"] = self.reply_key(r)
+                prompt["text"] += "ในช่องข้อความข้างคลิปหนีบกระดาษ แล้วกดส่ง"
+                for token, (label, _) in self.choices(r).items():
+                    prompt["text"] += "\nหรือกดปุ่มด้านล่างเพื่อใช้ชื่อจากหมายเหตุ"
+                    prompt["buttons"].insert(0, dict(label=label, callback_data=wiring.encode_callback(
+                        transaction_id, r["version"], "select_project", token)))
+                return prompt
             if code is None or r.get("entry_mode"):
                 return prompt
             if prompt["version"] != r["version"]:
@@ -740,6 +882,17 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
             if code:
                 prompt["text"] = "กิจการ · " + books[code]["name"] + "\n" + prompt["text"]
             if r["current_state"] == "waiting_review":
+                option = self.payer_option(r)
+                if option is not None:
+                    known, selected = option
+                    if known:
+                        prompt["text"] += "\nชื่อตรงกับผู้จ่ายแทนที่จำไว้ โปรดตรวจผู้โอนก่อนยืนยัน"
+                    if r["payer_choice"]:
+                        prompt["text"] += "\nเมื่อยืนยันจะ" + ("จำ" if selected else "ไม่จำ") + "ชื่อผู้จ่ายแทนกิจการนี้"
+                    prompt["buttons"].insert(1, dict(
+                        label="ไม่จำผู้จ่ายแทนคนนี้" if selected else "จำผู้โอนเป็นผู้จ่ายแทน",
+                        callback_data=wiring.encode_callback(transaction_id, r["version"],
+                            "forget_payer" if selected else "remember_payer")))
                 if r["project"] == GENERAL:
                     prompt["text"] += "\nส่วนกลางจะไม่ถูกนับเป็นต้นทุนหรือรายรับของหน้างานเฉพาะ"
                 prompt["buttons"][1:1] = [

@@ -59,6 +59,7 @@ MUTABLE_STATE_COLUMNS = {
     "entry_mode",
     "new_project",
     "project_suggested",
+    "payer_choice",
     "history_json",
     "current_state",
     "drive_file_id",
@@ -332,6 +333,9 @@ class SQLiteStateStore:
             "company_id": "TEXT",
             "project_id": "TEXT",
             "project_suggested": "INTEGER NOT NULL DEFAULT 0",
+            "payer_choice": "TEXT",
+            "payer_order": "INTEGER",
+            "other_candidates_json": "TEXT NOT NULL DEFAULT '[]'",
             "drive_upload_id": "TEXT",
             "sheets_claim_owner": "TEXT",
             "sheets_claim_expires_at": "TEXT",
@@ -465,6 +469,19 @@ class SQLiteStateStore:
                   AND current_state <> 'cancelled'
                 """
             )
+            # Both save paths finalize through this transition. Draft creation
+            # and later project corrections must not reorder payer decisions.
+            self._connection.execute("""
+                CREATE TRIGGER IF NOT EXISTS lekza_payer_order
+                AFTER UPDATE OF current_state ON transaction_state
+                WHEN NEW.current_state='confirmed' AND OLD.current_state<>'confirmed'
+                     AND NEW.payer_choice IS NOT NULL
+                BEGIN
+                    UPDATE transaction_state SET payer_order =
+                        (SELECT COALESCE(MAX(payer_order),0)+1 FROM transaction_state)
+                    WHERE transaction_id=NEW.transaction_id;
+                END
+            """)
             self._connection.commit()
         except Exception:
             self._connection.rollback()
@@ -513,7 +530,22 @@ class SQLiteStateStore:
             "SELECT * FROM transaction_state WHERE transaction_id = ?",
             (str(transaction_id),),
         ).fetchone()
-        return self._decode(row) if row is not None else None
+        if row is None:
+            return None
+        record = self._decode(row)
+        # Preserve the audit fields on disk. Old, already-open drafts can
+        # still point to a cancelled candidate when their card is re-rendered.
+        candidate = record.get("duplicate_candidate_transaction_id")
+        alternatives = iter(json.loads(record.pop("other_candidates_json")))
+        while candidate and record["current_state"].startswith("waiting_") and self._connection.execute(
+            "SELECT 1 FROM transaction_state WHERE tenant_id=? AND transaction_id=? "
+            "AND current_state='cancelled'", (record["tenant_id"], candidate)
+        ).fetchone():
+            other = next(alternatives, {})
+            candidate = other.get("transaction_id")
+            record["duplicate_candidate_transaction_id"] = candidate
+            record["duplicate_candidate_reasons"] = other.get("reasons", [])
+        return record
 
     def get_by_reference(self, tenant_id, reference_no):
         reference_key = _normalize_reference(reference_no)
@@ -522,7 +554,7 @@ class SQLiteStateStore:
         row = self._connection.execute(
             """
             SELECT * FROM transaction_state
-            WHERE tenant_id = ? AND reference_no_normalized = ?
+            WHERE tenant_id = ? AND reference_no_normalized = ? AND current_state <> 'cancelled'
             """,
             (str(tenant_id), reference_key),
         ).fetchone()
@@ -1203,6 +1235,10 @@ class TransactionFlow:
                 ),
                 "confidence": ocr_result.get("confidence"),
                 "duplicate_candidate_transaction_id": candidate_transaction_id,
+                "other_candidates_json": json.dumps([
+                    dict(transaction_id=item["transaction_id"], reasons=list(item["reasons"]))
+                    for item in ocr_result.get("other_candidates", [])
+                ]),
                 "duplicate_candidate_reasons_json": json.dumps(
                     candidate_reasons, ensure_ascii=False, separators=(",", ":")
                 ),
