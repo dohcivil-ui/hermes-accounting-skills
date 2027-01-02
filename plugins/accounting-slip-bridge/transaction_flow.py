@@ -59,6 +59,7 @@ MUTABLE_STATE_COLUMNS = {
     "entry_mode",
     "new_project",
     "project_suggested",
+    "payer_choice",
     "history_json",
     "current_state",
     "drive_file_id",
@@ -332,6 +333,7 @@ class SQLiteStateStore:
             "company_id": "TEXT",
             "project_id": "TEXT",
             "project_suggested": "INTEGER NOT NULL DEFAULT 0",
+            "payer_choice": "TEXT",
             "drive_upload_id": "TEXT",
             "sheets_claim_owner": "TEXT",
             "sheets_claim_expires_at": "TEXT",
@@ -513,7 +515,19 @@ class SQLiteStateStore:
             "SELECT * FROM transaction_state WHERE transaction_id = ?",
             (str(transaction_id),),
         ).fetchone()
-        return self._decode(row) if row is not None else None
+        if row is None:
+            return None
+        record = self._decode(row)
+        # Preserve the audit fields on disk. Old, already-open drafts can
+        # still point to a cancelled candidate when their card is re-rendered.
+        candidate = record.get("duplicate_candidate_transaction_id")
+        if candidate and self._connection.execute(
+            "SELECT 1 FROM transaction_state WHERE tenant_id=? AND transaction_id=? "
+            "AND current_state='cancelled'", (record["tenant_id"], candidate)
+        ).fetchone():
+            record["duplicate_candidate_transaction_id"] = None
+            record["duplicate_candidate_reasons"] = []
+        return record
 
     def get_by_reference(self, tenant_id, reference_no):
         reference_key = _normalize_reference(reference_no)
@@ -522,7 +536,7 @@ class SQLiteStateStore:
         row = self._connection.execute(
             """
             SELECT * FROM transaction_state
-            WHERE tenant_id = ? AND reference_no_normalized = ?
+            WHERE tenant_id = ? AND reference_no_normalized = ? AND current_state <> 'cancelled'
             """,
             (str(tenant_id), reference_key),
         ).fetchone()

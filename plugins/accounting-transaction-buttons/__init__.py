@@ -565,6 +565,18 @@ async def _show_prompt(mod, query, prompt):
     edit = getattr(query, "edit_message_text", None)
     if edit is not None:
         await edit(text=text, reply_markup=markup)
+    if prompt.get("ask_project_name"):
+        # An inline edit alone doesn't open the mobile keyboard. Keep the
+        # original buttons available even when the client can't start a reply.
+        try:
+            from telegram import ForceReply
+            await query.message.reply_text(
+                "พิมพ์ชื่อโครงการในช่องตอบกลับแล้วกดส่ง",
+                reply_markup=ForceReply(input_field_placeholder="ชื่อโครงการใหม่"),
+                parse_mode=None,
+            )
+        except Exception:
+            _LOG.warning("Project reply keyboard unavailable")
 
 
 async def _company_save(mod, controller, query, data, actor):

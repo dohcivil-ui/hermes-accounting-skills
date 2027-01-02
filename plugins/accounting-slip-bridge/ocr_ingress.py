@@ -221,6 +221,17 @@ class OcrIngressLedger:
         )
         connection.commit()
 
+    @staticmethod
+    def _cancelled(connection, row):
+        if row["state"] != "completed" or not row["transaction_id"]:
+            return False
+        if not connection.execute("PRAGMA table_info(transaction_state)").fetchone():
+            return False
+        return connection.execute(
+            "SELECT 1 FROM transaction_state WHERE transaction_id=? AND tenant_id=? "
+            "AND current_state='cancelled'", (row["transaction_id"], row["tenant_id"])
+        ).fetchone() is not None
+
     def lookup_message(self, *, tenant_id, message_identity):
         connection = self._connect()
         try:
@@ -233,6 +244,10 @@ class OcrIngressLedger:
                 """,
                 (str(tenant_id), str(message_identity)),
             ).fetchone()
+            if row and self._cancelled(connection, row):
+                result = self._existing_outcome(row, str(message_identity))
+                result.status = "cancelled"
+                return result
         finally:
             connection.close()
         return self._existing_outcome(row, str(message_identity)) if row else None
@@ -260,6 +275,7 @@ class OcrIngressLedger:
                 """,
                 (tenant_id, message_identity),
             ).fetchone()
+            replay = row is not None
             if row is None:
                 row = connection.execute(
                     """
@@ -280,6 +296,25 @@ class OcrIngressLedger:
                     (tenant_id, message_identity, row["ingress_id"], now.isoformat()),
                 )
                 outcome = self._existing_outcome(row, message_identity)
+                if self._cancelled(connection, row):
+                    # Old Telegram updates cannot reopen a cancelled slip. Only a new
+                    # message with identical bytes may reuse the original OCR result.
+                    if replay:
+                        outcome.status = "cancelled"
+                    else:
+                        cached = json.loads(row["ocr_result_json"])
+                        if cached["source_image_sha256"] != content_sha256:
+                            raise ValueError("Cached slip identity mismatch")
+                        cached["reused_after_cancel"] = True
+                        cached["reuse_message_identity"] = message_identity
+                        connection.execute(
+                            "UPDATE ocr_ingress SET state='ready',transaction_id=NULL,"
+                            "claim_owner=?,claim_expires_at=?,updated_at=?,ocr_result_json=? "
+                            "WHERE ingress_id=?",
+                            (owner_id, expires_at, now.isoformat(), json.dumps(cached), row["ingress_id"]),
+                        )
+                        outcome.status, outcome.owner_id = "ready", owner_id
+                        outcome.transaction_id, outcome.ocr_result = None, cached
                 if outcome.status == "resume":
                     connection.execute(
                         """
@@ -434,6 +469,7 @@ class OcrIngressLedger:
         current_reference = _normalize_reference(current.get("reference_no"))
         connection = self._connect()
         try:
+            connection.execute("BEGIN")
             ingress_rows = connection.execute(
                 """
                 SELECT transaction_id, perceptual_hash, ocr_result_json
@@ -450,11 +486,16 @@ class OcrIngressLedger:
                 ).fetchall()
             }
             transaction_rows = []
+            cancelled = set()
             required = {
                 "transaction_id", "tenant_id", "current_state",
                 "ocr_fields_json", "created_at",
             }
             if required.issubset(transaction_columns):
+                cancelled = {r[0] for r in connection.execute(
+                    "SELECT transaction_id FROM transaction_state WHERE tenant_id=? "
+                    "AND current_state='cancelled'", (outcome.tenant_id,)
+                )}
                 fingerprint_column = (
                     "source_perceptual_hash"
                     if "source_perceptual_hash" in transaction_columns else "NULL"
@@ -474,6 +515,7 @@ class OcrIngressLedger:
             connection.close()
         rows_by_transaction = {
             row["transaction_id"]: row for row in ingress_rows
+            if row["transaction_id"] not in cancelled
         }
         rows_by_transaction.update({
             row["transaction_id"]: row for row in transaction_rows
@@ -543,7 +585,7 @@ class OcrIngressLedger:
                 expired = datetime.fromisoformat(row["claim_expires_at"]) <= _utc_now()
             except (TypeError, ValueError):
                 expired = True
-            if expired:
+            if expired and ocr_result.get("reuse_message_identity", message_identity) == message_identity:
                 status = "resume"
         elif state == "claimed":
             try:

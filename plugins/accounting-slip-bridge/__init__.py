@@ -1050,6 +1050,8 @@ def call_akson_ocr(image_path_or_url):
 
 def _duplicate_ingress_response(outcome, gateway, source, *, current_meter=None):
     status = getattr(outcome, "status", "failed")
+    if status == "cancelled":
+        return {"action": "skip"}
     if _private_company_runtime():
         notices = {
             "duplicate": "พบสลิปเดิมแล้ว กรุณาตรวจรายการล่าสุดหรือพิมพ์ /recover หากยังไม่ได้รับปุ่มยืนยัน",
