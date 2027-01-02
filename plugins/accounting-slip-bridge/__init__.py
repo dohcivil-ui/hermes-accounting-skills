@@ -1347,6 +1347,7 @@ def register(ctx):
                     return _duplicate_ingress_response(ingress_outcome, gateway, source, current_meter=current)
                 if candidates:
                     ocr_res["duplicate_candidate"] = candidates[0]
+                    ocr_res["other_candidates"] = candidates[1:]
                 if not date_extraction_attempted and not batch_fields:
                     ocr_res = _normalize_ocr_result_for_handoff(ocr_res)
                     _add_extracted_date(

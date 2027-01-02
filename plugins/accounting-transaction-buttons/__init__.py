@@ -559,6 +559,9 @@ async def _send_confirmation_uncertain_notice(message):
         _LOG.warning("Lekza callback notice unavailable (%s)", type(exc).__name__)
 
 
+_PROJECT_REPLY = "พิมพ์ชื่อโครงการในช่องตอบกลับแล้วกดส่ง"
+
+
 async def _show_prompt(mod, query, prompt):
     text = str(prompt.get("text") or "Lekza")
     markup = _rows(mod, prompt)
@@ -571,7 +574,7 @@ async def _show_prompt(mod, query, prompt):
         try:
             from telegram import ForceReply
             await query.message.reply_text(
-                "พิมพ์ชื่อโครงการในช่องตอบกลับแล้วกดส่ง",
+                f"{_PROJECT_REPLY}\nร่าง {prompt['reply_key']}",
                 reply_markup=ForceReply(input_field_placeholder="ชื่อโครงการใหม่"),
                 parse_mode=None,
             )
@@ -914,13 +917,16 @@ def _patch_module_locked(mod_name, *, strict):
                 user_id = str(user_id_value or "")
                 if not live:
                     _validate_staging_actor(chat_id, user_id)
-                result = await asyncio.to_thread(
-                    _controller_from_environment().handle_manual_message,
-                    text,
-                    platform="telegram",
-                    chat_id=chat_id,
-                    telegram_user_id=user_id,
-                )
+                controller = _controller_from_environment()
+                actor = dict(platform="telegram", chat_id=chat_id, telegram_user_id=user_id)
+                quoted = getattr(getattr(message, "reply_to_message", None), "text", None)
+                if isinstance(quoted, str) and quoted.startswith(_PROJECT_REPLY):
+                    match = re.fullmatch(_PROJECT_REPLY + r"\nร่าง ([a-f0-9]{12})", quoted)
+                    if not match or getattr(controller, "company_pilot", False) is not True:
+                        return await message.reply_text("กรุณาเปิดรายการที่ต้องการอีกครั้ง")
+                    result = await asyncio.to_thread(controller.handle_project_reply, match[1], text, **actor)
+                else:
+                    result = await asyncio.to_thread(controller.handle_manual_message, text, **actor)
                 _LOG.info(
                     "Lekza manual result present=%s ok=%s prompt_present=%s "
                     "error_code=%s diagnostic_stage=%s diagnostic_reason=%s",

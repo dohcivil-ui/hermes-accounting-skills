@@ -295,7 +295,7 @@ class OcrIngressLedger:
                     """,
                     (tenant_id, message_identity, row["ingress_id"], now.isoformat()),
                 )
-                outcome = self._existing_outcome(row, message_identity)
+                outcome = self._existing_outcome(row, message_identity, fresh=not replay)
                 if self._cancelled(connection, row):
                     # Old Telegram updates cannot reopen a cancelled slip. Only a new
                     # message with identical bytes may reuse the original OCR result.
@@ -316,6 +316,10 @@ class OcrIngressLedger:
                         outcome.status, outcome.owner_id = "ready", owner_id
                         outcome.transaction_id, outcome.ocr_result = None, cached
                 if outcome.status == "resume":
+                    if outcome.ocr_result.get("reused_after_cancel"):
+                        outcome.ocr_result["reuse_message_identity"] = message_identity
+                        connection.execute("UPDATE ocr_ingress SET ocr_result_json=? WHERE ingress_id=?",
+                                           (json.dumps(outcome.ocr_result), row["ingress_id"]))
                     connection.execute(
                         """
                         UPDATE ocr_ingress
@@ -569,7 +573,7 @@ class OcrIngressLedger:
                 })
         return candidates
 
-    def _existing_outcome(self, row, message_identity):
+    def _existing_outcome(self, row, message_identity, *, fresh=False):
         state = row["state"]
         status = {
             "completed": "duplicate",
@@ -585,7 +589,7 @@ class OcrIngressLedger:
                 expired = datetime.fromisoformat(row["claim_expires_at"]) <= _utc_now()
             except (TypeError, ValueError):
                 expired = True
-            if expired and ocr_result.get("reuse_message_identity", message_identity) == message_identity:
+            if expired and (fresh or ocr_result.get("reuse_message_identity", message_identity) == message_identity):
                 status = "resume"
         elif state == "claimed":
             try:

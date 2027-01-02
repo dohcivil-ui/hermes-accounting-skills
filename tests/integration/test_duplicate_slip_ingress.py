@@ -94,7 +94,9 @@ class DuplicateSlipIngressTests(unittest.TestCase):
             with store._connection:
                 store._connection.execute("UPDATE ocr_ingress SET claim_expires_at=NULL")
             self.assertEqual('processing', obtain('one').status)
-            fresh = obtain('two')
+            fresh = obtain('after-interruption')
+            self.assertEqual('ready', fresh.status)
+            self.assertEqual('processing', obtain('two').status)
             self.assertEqual(1, self.calls)
             changed = self.root / 'changed.png'
             with Image.open(self.image) as canvas:
@@ -109,6 +111,26 @@ class DuplicateSlipIngressTests(unittest.TestCase):
             self.assertEqual([new['transaction_id']], [m['transaction_id'] for m in matches])
             self.assertIn('exact_reference', matches[0]['reasons'])
             self.assertEqual(2, self.calls)
+        finally:
+            store.close()
+
+    def test_cancelled_primary_keeps_another_active_warning(self):
+        module = load_module("lekza_candidates_flow", FLOW_PATH)
+        store = module.SQLiteStateStore(self.db_path)
+        try:
+            flow = module.TransactionFlow(store, allowed_source_roots=[self.root], projects=['A'])
+            actor = dict(platform='telegram', chat_id='chat', telegram_user_id='user')
+            def draft(ref, **extra):
+                return flow.begin(tenant_id='tenant-1', thread_id=None, session_id='s',
+                                  source_image_path=self.image, ocr_result=dict(self.read_ocr(ref), **extra),
+                                  **actor)
+            a, b = draft('REF-100'), draft('REF-101')
+            options = [dict(transaction_id=t['transaction_id'], reasons=['near_reference']) for t in (a,b)]
+            c = draft('REF-102', duplicate_candidate=options[0], other_candidates=options[1:])
+            for prior, expected in [(a, b['transaction_id']), (b, None)]:
+                flow.cancel(prior['transaction_id'], expected_version=prior['version'], **actor)
+                self.assertEqual(expected, flow.get_transaction(c['transaction_id'], **actor)[
+                    'duplicate_candidate_transaction_id'])
         finally:
             store.close()
 

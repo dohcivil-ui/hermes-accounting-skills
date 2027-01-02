@@ -297,6 +297,47 @@ class PilotTests(unittest.TestCase):
         self.assertIsNone(routes.payer_key(dict(payer='นาย ***'), BOOKS))
         self.assertEqual('income', routes.suggest(BOOKS, dict(fields, payee='Beta'), '', rows[:1])['transaction_type'])
 
+    def test_reply_bound_to_owner_version_and_project(self):
+        def ask(ref):
+            tx = self.begin(ref=ref)
+            self.choose(tx, 'Alpha')
+            return tx, self.choose(tx, 'สร้างโครงการใหม่')['prompt']['reply_key']
+        a, ka = ask('REF-110')
+        self.choose(a, 'กลับ')
+        b, kb = ask('REF-111')
+        for key, actor in [(ka, self.actor), (kb, dict(self.actor, telegram_user_id='other'))]:
+            self.assertFalse(self.ctrl.handle_project_reply(key, 'ชื่อเก่า', **actor)['ok'])
+        self.assertTrue(self.ctrl.handle_project_reply(kb, 'สวนจำลอง', **self.actor)['ok'])
+        self.assertFalse(self.ctrl.handle_project_reply(kb, 'เปลี่ยนชื่อ', **self.actor)['ok'])
+        self.assertEqual('สวนจำลอง', self.flow.get_transaction(b, **self.actor)['project'])
+        self.assertFalse(self.flow.get_transaction(a, **self.actor)['project'])
+
+    def test_confirm_order_and_overlapping_remember_buttons(self):
+        from tests.integration.test_telegram_transaction_wiring import FakeSavePipeline
+        pipeline = FakeSavePipeline(self.flow)
+        with patch.object(google, 'ProductionSavePipeline', return_value=pipeline):
+            self.ctrl = routes.controller(wiring, google, self.flow, Mock(), [], lambda: None,
+                dict(books=BOOKS, owner='owner'), Mock())
+        fields = dict(payer='นาย ตัวอย่าง ก***')
+        a,b,c = [self.begin('Alpha | โครงการ ถนน A | ค่าแรง', ref=f'REF-12{i}', **fields) for i in range(3)]
+        button = next(x['callback_data'] for x in self.ctrl.render(b, **self.actor)['buttons']
+                      if 'จำผู้โอน' in x['label'])
+        with patch.object(routes, 'serialize_writes', return_value=nullcontext()):
+            self.choose(c, 'จำผู้โอน')
+            self.choose(c, 'คอนเฟิร์ม')
+            self.assertTrue(self.ctrl.handle_callback(button, **self.actor)['ok'])
+            self.assertEqual('PILOT-01', self.flow.get_transaction(b, **self.actor)['payer_choice'])
+            self.choose(b, 'คอนเฟิร์ม')
+            self.choose(a, 'ไม่จำผู้จ่าย')
+            self.choose(a, 'คอนเฟิร์ม')
+        self.assertEqual(3, pipeline.calls)
+        self.assertFalse(routes.remembered_companies(BOOKS, fields, self.ctrl.history(
+            self.flow.get_transaction(a, **self.actor))))
+        closed = dict(p=dict(name='งานรั้วสวนตัวอย่าง', state='closed'))
+        proposal = routes.review_proposal(BOOKS, dict(payer='Alpha', note='โครงการ งานรั้ว สวนตัวอย่าง'),
+                                          '', [], catalog=closed)
+        self.assertFalse(proposal.get('project'))
+
     def test_manual_and_change_company(self):
         tx = self.begin()
         self.assertTrue(self.choose(tx,'Alpha')['ok'])

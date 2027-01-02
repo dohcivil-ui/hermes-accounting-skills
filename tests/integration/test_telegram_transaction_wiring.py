@@ -81,12 +81,13 @@ class TelegramTransactionWiringTests(unittest.TestCase):
                                     InlineKeyboardMarkup=lambda rows: rows)
         query = types.SimpleNamespace(edit_message_text=AsyncMock(),
                                      message=types.SimpleNamespace(reply_text=AsyncMock()))
-        prompt = dict(text='พิมพ์ชื่อ', ask_project_name=True,
+        prompt = dict(text='พิมพ์ชื่อ', ask_project_name=True, reply_key='0123456789ab',
                       buttons=[dict(label='กลับ', callback_data='back')])
         telegram = types.SimpleNamespace(ForceReply=lambda **kwargs: kwargs)
         with patch.dict(sys.modules, {'telegram': telegram}):
             asyncio.run(plugin._show_prompt(mod, query, prompt))
             query.message.reply_text.assert_awaited_once()
+            self.assertIn('ร่าง 0123456789ab', query.message.reply_text.await_args.args[0])
             markup = query.message.reply_text.await_args.kwargs['reply_markup']
             self.assertEqual('ชื่อโครงการใหม่', markup['input_field_placeholder'])
             query.message.reply_text.side_effect = RuntimeError('unavailable')

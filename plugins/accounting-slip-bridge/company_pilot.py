@@ -324,6 +324,10 @@ def memo_project(note, catalog):
         proposed = name(raw)
     except ValueError:
         return None
+    return checked_project(proposed, catalog)
+
+
+def checked_project(proposed, catalog):
     # An archived/closed job cannot be recreated by changing whitespace.
     matches = [j for j in catalog.values() if normalize(j["name"]).replace(" ", "")
                == normalize(proposed).replace(" ", "")]
@@ -423,6 +427,9 @@ def suggest(books, fields, caption, history, *, catalog=None):
     if catalog is not None:
         projects = active_projects(catalog)
     project, hinted = project_hint(caption + "\n" + note, projects)
+    if (catalog is not None and project and project not in projects
+            and not project_hint(caption, projects)[1]):
+        project = checked_project(project, catalog)
     if not hinted and memo_project(note, {}):
         # Show the explicit choice even if payee history normally picks a job.
         hinted = True
@@ -552,7 +559,7 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                 records = db.execute("""SELECT company_id,project,transaction_type,category,ocr_fields_json,payer_choice
                     FROM transaction_state WHERE current_state='confirmed' AND company_id IS NOT NULL
                     AND platform=? AND chat_id=? AND telegram_user_id=? AND tenant_id=?
-                    ORDER BY rowid DESC""",
+                    ORDER BY payer_order DESC, rowid DESC""",
                     tuple(r[k] for k in ("platform", "chat_id", "telegram_user_id", "tenant_id")))
                 return [dict(item, ocr_fields=json.loads(item["ocr_fields_json"])) for item in records]
 
@@ -694,11 +701,11 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                     chosen = self.date_choices(r)[ident.value_token]
                     return self.handle_manual_input(r["transaction_id"], r["version"], chosen.isoformat(), **actor)
                 check(not r["needs_reference"] and not r["needs_amount"] and r["entry_mode"] != "date")
-                if state == "waiting_review" and action == "remember_payer":
+                if state == "waiting_review" and action in ("remember_payer", "forget_payer"):
                     check(not r["entry_mode"] and r["company_id"] in books)
                     option = self.payer_option(r)
                     check(option is not None)
-                    changes = dict(payer_choice=("-" if option[1] else "") + r["company_id"])
+                    changes = dict(payer_choice=("-" if action == "forget_payer" else "") + r["company_id"])
                 elif r["entry_mode"] == "note":
                     check(action == "back")
                     changes = dict(entry_mode=None)
@@ -732,6 +739,19 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                 return self._error("malformed_callback")
             except Exception as exc:
                 return self._flow_error(exc)
+
+        @staticmethod
+        def reply_key(row):
+            return hashlib.sha256(f'{row["transaction_id"]}/{row["version"]}'.encode()).hexdigest()[:12]
+
+        def handle_project_reply(self, key, text, **actor):
+            matches = [row for row in flow._store.list_manual_pending(**actor)
+                       if row.get("company_id") in books and row["current_state"] == "waiting_project"
+                       and row["entry_mode"] == "new_project" and self.reply_key(row) == key]
+            if len(matches) != 1:
+                return dict(ok=False, message="คำขอชื่อนี้หมดอายุแล้ว กรุณาเปิดรายการที่ต้องการอีกครั้ง")
+            row = matches[0]
+            return self.handle_manual_input(row["transaction_id"], row["version"], text, **actor)
 
         def handle_manual_input(self, transaction_id, expected_version, text, *, pending_manual_input=None, **actor):
             try:
@@ -831,6 +851,7 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                 return prompt
             if code and r["entry_mode"] == "new_project" and r["current_state"] == "waiting_project":
                 prompt["ask_project_name"] = True
+                prompt["reply_key"] = self.reply_key(r)
                 prompt["text"] += "ในช่องข้อความข้างคลิปหนีบกระดาษ แล้วกดส่ง"
                 for token, (label, _) in self.choices(r).items():
                     prompt["text"] += "\nหรือกดปุ่มด้านล่างเพื่อใช้ชื่อจากหมายเหตุ"
@@ -870,7 +891,8 @@ def controller(wiring, google, flow, fallback, projects, provider, settings, pub
                         prompt["text"] += "\nเมื่อยืนยันจะ" + ("จำ" if selected else "ไม่จำ") + "ชื่อผู้จ่ายแทนกิจการนี้"
                     prompt["buttons"].insert(1, dict(
                         label="ไม่จำผู้จ่ายแทนคนนี้" if selected else "จำผู้โอนเป็นผู้จ่ายแทน",
-                        callback_data=wiring.encode_callback(transaction_id, r["version"], "remember_payer")))
+                        callback_data=wiring.encode_callback(transaction_id, r["version"],
+                            "forget_payer" if selected else "remember_payer")))
                 if r["project"] == GENERAL:
                     prompt["text"] += "\nส่วนกลางจะไม่ถูกนับเป็นต้นทุนหรือรายรับของหน้างานเฉพาะ"
                 prompt["buttons"][1:1] = [
